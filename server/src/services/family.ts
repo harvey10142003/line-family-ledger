@@ -70,6 +70,7 @@ export async function joinFamily(params: {
   lineUserId: string;
   displayName: string;
   avatarUrl?: string;
+  channel?: 'LINE' | 'LIFF';
 }): Promise<{ family: Family; member: FamilyMember } | { error: 'not_found' | 'already_joined' }> {
   const family = await prisma.family.findUnique({
     where: { familyCode: params.familyCode.toUpperCase() },
@@ -91,7 +92,7 @@ export async function joinFamily(params: {
     },
   });
   // 稽核（P0-4）：多一個人看得到全家共同的帳
-  await recordAudit({ familyId: family.id, actorMemberId: member.id, channel: 'LINE', action: 'MEMBER_JOIN', targetType: 'MEMBER', targetId: member.id, detail: { role: 'MEMBER' } });
+  await recordAudit({ familyId: family.id, actorMemberId: member.id, channel: params.channel ?? 'LINE', action: 'MEMBER_JOIN', targetType: 'MEMBER', targetId: member.id, detail: { role: 'MEMBER' } });
 
   return { family, member };
 }
@@ -102,4 +103,42 @@ export async function findMemberByLineId(lineUserId: string): Promise<(FamilyMem
     include: { family: true },
     orderBy: { joinedAt: 'desc' },
   });
+}
+
+// ===== 邀請連結（記帳簿點開 https://liff.line.me/{liffId}?code=XXXXXX）=====
+// 家庭碼格式：6 碼，字母表同 genCode（避開 0/O/1/I）；大小寫不分
+export function normalizeFamilyCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const c = raw.trim().toUpperCase();
+  return /^[A-HJ-NP-Z2-9]{6}$/.test(c) ? c : null;
+}
+
+/** 邀請預覽：家庭名稱與成員數（不給成員名單）。找不到回 null。 */
+export async function getInvitePreview(code: string): Promise<{ familyId: string; name: string; memberCount: number } | null> {
+  const fam = await prisma.family.findUnique({ where: { familyCode: code }, select: { id: true, name: true, _count: { select: { members: true } } } });
+  return fam ? { familyId: fam.id, name: fam.name, memberCount: fam._count.members } : null;
+}
+
+export type InviteJoinResult =
+  | { ok: true; family: Family; member: FamilyMember }
+  | { ok: false; error: 'invalid_code' | 'not_found' | 'already_joined' | 'already_in_family'; familyName?: string };
+
+/**
+ * 記帳簿按「加入」：lineUserId 一律是後端驗過 ID token 的 sub（不信前端）。
+ * 已在任何家庭 → 不能再加入（已是這個家庭＝already_joined；別的家庭＝already_in_family，附那個家庭名稱）。
+ */
+export async function joinFamilyByInvite(params: { rawCode: unknown; lineUserId: string; displayName: string; avatarUrl?: string }): Promise<InviteJoinResult> {
+  const code = normalizeFamilyCode(params.rawCode);
+  if (!code) return { ok: false, error: 'invalid_code' };
+  const target = await prisma.family.findUnique({ where: { familyCode: code } });
+  if (!target) return { ok: false, error: 'not_found' };
+  const mine = await findMemberByLineId(params.lineUserId);
+  if (mine) {
+    return mine.familyId === target.id
+      ? { ok: false, error: 'already_joined', familyName: target.name }
+      : { ok: false, error: 'already_in_family', familyName: mine.family.name };
+  }
+  const r = await joinFamily({ familyCode: code, lineUserId: params.lineUserId, displayName: params.displayName, avatarUrl: params.avatarUrl, channel: 'LIFF' });
+  if ('error' in r) return { ok: false, error: r.error, familyName: target.name };
+  return { ok: true, family: r.family, member: r.member };
 }

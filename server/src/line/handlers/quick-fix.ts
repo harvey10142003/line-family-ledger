@@ -6,6 +6,7 @@ import { logger } from '../../logger';
 import { loadAccessScope, getWritableTransaction } from '../../services/access';
 import { AccessError, type AccessScope } from '../../lib/access';
 import { auditCreateOp, txSubject } from '../../services/audit';
+import { receiptCategoryOps } from '../../services/receipt';
 
 function ntd(n: number): string {
   return `$${n.toLocaleString('en-US')}`;
@@ -152,8 +153,11 @@ export async function handleQuickFix(userId: string, replyToken: string, action:
         await lineClient.replyMessage({ replyToken, messages: [{ type: 'text', text: '分類無效。' }] });
         return true;
       }
+      // 收據明細一起改（分類以品項為單位，只改 Transaction 的話報表不會變）
+      const itemOps = await receiptCategoryOps(txId, catId);
       await prisma.$transaction([
         prisma.transaction.update({ where: { id: txId }, data: { categoryId: catId } }),
+        ...itemOps,
         auditCreateOp({
           familyId: found.member.familyId,
           actorMemberId: found.member.id,

@@ -2,7 +2,8 @@ import type { MessageEvent, FileEventMessage } from '@line/bot-sdk';
 import { lineClient, lineBlobClient } from '../client';
 import { findMemberByLineId } from '../../services/family';
 import { prisma } from '../../prisma';
-import { parseBillFile, type ParsedBillItem } from '../../ai/gemini';
+import { parseBillFile, parseReceiptDocument, type ParsedBillItem } from '../../ai/gemini';
+import { recordReceiptFromRaw } from './message-image';
 import { recordTransactionsBatch } from '../../services/transaction';
 import { resolveAccountId } from '../../services/account';
 import { loadAccessScope } from '../../services/access';
@@ -64,7 +65,26 @@ export async function handleFileMessage(
   try {
     const stream = await lineBlobClient.getMessageContent(event.message.id);
     const buffer = await streamToBuffer(stream as unknown as NodeJS.ReadableStream);
-    items = await parseBillFile(buffer, 'application/pdf', categories);
+    const parsed = await parseBillFile(buffer, 'application/pdf', categories);
+    if (parsed === 'SINGLE_RECEIPT') {
+      // 一張電子發票／收據 PDF：跟拍照收據同一套（一張記成一筆、明細完整保存）；信用卡帳單維持逐筆
+      const raw = await parseReceiptDocument(buffer, 'application/pdf', categories);
+      if (raw === null) {
+        await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: '發票解析失敗了 😢 請確認是清楚的 PDF 再試一次。' }] });
+        return;
+      }
+      await recordReceiptFromRaw({
+        member,
+        raw,
+        sentAt: new Date(event.timestamp || Date.now()),
+        replyToken: event.replyToken,
+        source: 'MANUAL',
+        imageUrl: `line-file:${event.message.id}`,
+        sourceMessageId: event.message.id,
+      });
+      return;
+    }
+    items = parsed;
   } catch (err) {
     logger.error({ err, userId }, 'bill parse failed');
     await lineClient.replyMessage({

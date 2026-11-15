@@ -69,6 +69,13 @@ schema 只加不改（新表 `AuditLog`，預期 SQL 見 `finance-hub-p0-securit
 開機建的 trigger／函式（擋 AuditLog 的 UPDATE／DELETE／TRUNCATE）回退後留著無害。回退期間沒有稽核紀錄、不能登記帳單戶名。
 詳見 `finance-hub-p0-security.md`。
 
+### 收據一張記成一筆＋邀請連結加入（11-15，feat/finance-hub-receipt-single-record，接在 75e2569 之後）
+
+schema 只加不改（Receipt 加表頭欄位、新表 `ReceiptItem`，預期 SQL 見 `finance-hub-receipt-single-record-expected-db-push.sql`；
+刻意沒加唯一約束，開機 db push 不會有資料遺失警告）。回退仍要 SKIP_DB_PUSH（舊 schema 的 db push 會想刪 `ReceiptItem` 與新欄位）。
+回退後舊程式不讀 `ReceiptItem`：新收據仍是一筆（金額正確），但分類占比／預算／月報會整筆算在主要分類（多分類發票的分類拆分暫時看不到），
+記帳簿看不到明細；新拍的收據回到「逐項拆筆」舊行為。成員加入（/join）是新路由，回退後邀請連結回到「只看到尚未加入」。
+
 ## 回退之後
 
 - 容器是用 override 起來的：之後有人跑 `deploy-sub.sh ledger-server …`／`install.sh` 重建時沒有 override，

@@ -2,7 +2,7 @@
 //
 // 三個職責：
 // 1. parseLedgerText: 「午餐 120」「台新轉 5000 到國泰」→ 每一筆的意圖＋欄位原文（數字、日期、帳戶由程式算）
-// 2. parseReceiptImage: 收據圖片 → 單筆 { totalAmount, items[], merchant, paidAt, suggestedCategory }
+// 2. parseReceiptDocument: 收據圖片／電子發票 PDF → 一張一筆的完整結構（表頭＋全部明細，lib/receipt.ts 整理）
 // 3. parseBillFile: PDF 帳單 → 多筆 ParsedTransaction[]（信用卡月帳單、水電瓦斯）
 
 // 這支只組 prompt 與 schema、整理回應；真正送出一律走 ai/gemini-gateway.ts（送出前遮罩、寫長度與命中數 log）。
@@ -10,6 +10,7 @@ import type { GenerationConfig } from '@google/generative-ai';
 import { generateWithGemini, SchemaType } from './gemini-gateway';
 import { logger } from '../logger';
 import type { LedgerParseRaw } from '../lib/ledger-plan';
+import type { RawReceipt } from '../lib/receipt';
 
 // 錯誤只記類型：JSON.parse 的錯誤訊息會夾帶一段回應原文（可能有個資）
 function errKind(err: unknown): string {
@@ -24,13 +25,6 @@ export type ParsedTransaction = {
   accountName?: string | null; // 付款帳戶提示，對不上家庭帳戶則 null
 };
 
-export type ParsedReceipt = {
-  totalAmount: number;
-  merchant?: string;
-  paidAt?: string;
-  items: { name: string; amount: number; categoryName?: string }[];
-  suggestedCategory?: string;
-};
 
 export type CategoryHint = { name: string; type: 'EXPENSE' | 'INCOME' };
 
@@ -146,13 +140,20 @@ export async function parseLedgerText(
   }
 }
 
-// 階段 2a：收據圖片 OCR。辨識總金額、商家、品項、日期，並從家庭分類挑一個建議分類。
-export async function parseReceiptImage(
-  imageBuffer: Buffer,
+// 收據／發票辨識（11-15 改版：一張記成一筆）。回「完整結構」：表頭＋全部明細（0 元、套餐內含、附屬選項都要）＋
+// 付款方式原文＋發票號碼。數字、日期合理性、遮罩、分攤、分類退回都由程式做（lib/receipt.ts normalizeReceipt），
+// 這裡只組 prompt／schema 並把 JSON 原樣交回。圖片與 PDF 是二進位、沒辦法先遮罩（gateway 會記 binaryReason）。
+// 回 null＝Gemini 失敗或回應不是 JSON。
+export async function parseReceiptDocument(
+  fileBuffer: Buffer,
   mimeType: string,
   categories: CategoryHint[],
-): Promise<ParsedReceipt | null> {
+): Promise<RawReceipt | null> {
   const expenseNames = categories.filter((c) => c.type === 'EXPENSE').map((c) => c.name);
+  const S = (description: string) => ({ type: SchemaType.STRING, description });
+  const N = (description: string) => ({ type: SchemaType.NUMBER, description });
+  const B = (description: string) => ({ type: SchemaType.BOOLEAN, description });
+  const catEnum = expenseNames.length ? expenseNames : ['其他支出'];
 
   const generationConfig: GenerationConfig = {
     temperature: 0,
@@ -160,90 +161,91 @@ export async function parseReceiptImage(
     responseSchema: {
       type: SchemaType.OBJECT,
       properties: {
-        isReceipt: {
-          type: SchemaType.BOOLEAN,
-          description: '這張圖是否為收據／發票／帳單（看得出消費金額）',
-        },
-        totalAmount: {
-          type: SchemaType.NUMBER,
-          description: '消費總金額，正數。看不出來填 0',
-        },
-        merchant: { type: SchemaType.STRING, description: '商家名稱，沒有就空字串' },
-        paidAt: {
-          type: SchemaType.STRING,
-          description: '消費日期，格式 YYYY-MM-DD；看不出來就空字串',
-        },
-        suggestedCategory: {
-          type: SchemaType.STRING,
-          format: 'enum',
-          enum: expenseNames,
-          description: '從支出分類清單挑一個最貼切的',
-        },
+        isReceipt: B('這是否為收據／發票／明細單（看得出消費金額）'),
+        docType: { type: SchemaType.STRING, format: 'enum', enum: ['E_INVOICE', 'RECEIPT', 'DETAIL', 'BILL_PDF'], description: 'E_INVOICE 電子發票證明聯／RECEIPT 收據／DETAIL 交易明細單／BILL_PDF 帳單' },
+        merchantName: S('商店名稱（公司名或品牌，例「富利餐飲 肯德基」），沒有空字串'),
+        merchantBranch: S('分店（例「高雄橋頭店」），沒有空字串'),
+        merchantTaxId: S('賣方統一編號 8 碼，沒有空字串'),
+        merchantAddress: S('商店地址，沒有空字串'),
+        merchantPhone: S('商店電話，沒有空字串'),
+        purchasedAt: S('消費日期時間，西元年「YYYY-MM-DD HH:mm」；民國年請加 1911；只有日期就「YYYY-MM-DD」；看不出來空字串'),
+        printedAt: S('收據上另外印的列印時間（跟消費時間不同才填），格式同上，沒有空字串'),
+        invoiceNo: S('發票號碼（兩個英文字母＋8 碼數字，例 HP30575429），沒有空字串'),
+        randomCode: S('發票隨機碼 4 碼，沒有空字串'),
+        tradeSerial: S('交易序號／單號（例 081-2754），沒有空字串'),
+        machineNo: S('機台號碼，沒有空字串'),
+        cashierNo: S('收銀員代號，沒有空字串'),
+        pageInfo: S('頁次（例 1/1），沒有空字串'),
+        itemsSubtotal: N('品項小計，沒有填 0'),
+        salesAmount: N('銷售額（未稅），沒有填 0'),
+        taxAmount: N('稅額，沒有填 0'),
+        discountAmount: N('整單折扣金額（正數），沒有填 0'),
+        serviceCharge: N('服務費，沒有填 0'),
+        totalAmount: N('總計／合計'),
+        paidAmount: N('實付金額（扣掉折扣、含稅），跟總計一樣就填一樣'),
+        currency: S('幣別 ISO 代碼（台幣 TWD）'),
+        paymentRaw: S('付款方式原文照抄（例「Kiosk LinePay-D/I」「VISA ****1234」「現金」），沒有空字串'),
+        cardLast4: S('信用卡末四碼，沒有空字串'),
+        carrierType: S('載具類型（手機條碼、自然人憑證、會員載具），沒有空字串'),
+        carrierNo: S('載具號碼原文（例 /ABC1234），沒有空字串'),
+        donationCode: S('愛心碼，沒有空字串'),
+        tableNo: S('桌號，沒有空字串'),
+        guestCount: N('人數，沒有填 0'),
+        remark: S('收據上的備註原文，沒有空字串'),
+        confidence: N('你對這次辨識的信心 0～1'),
+        rawText: S('收據上看得到的全部文字，逐行照抄'),
+        suggestedCategory: { type: SchemaType.STRING, format: 'enum', enum: catEnum, description: '整張收據最貼切的支出分類' },
         items: {
           type: SchemaType.ARRAY,
-          description: '品項明細（最多 20 筆），看不出明細可空陣列',
+          description: '收據上每一行品項，照收據順序全部列出：0 元的、套餐內含的、附屬選項（去冰、甜度、加大）都要列',
           items: {
             type: SchemaType.OBJECT,
             properties: {
-              name: { type: SchemaType.STRING },
-              amount: { type: SchemaType.NUMBER },
-              categoryName: { type: SchemaType.STRING, format: 'enum', enum: expenseNames, description: '該品項的支出分類' },
+              name: S('品名原文'),
+              quantity: N('數量，沒寫填 1'),
+              unitPrice: N('單價，沒寫填 0'),
+              amount: N('這一行的小計（0 元就填 0；折扣列填負數）'),
+              taxFlag: S('稅別標記原文（TX、TZ、TF），沒有空字串'),
+              isOption: B('是不是上一個品項的附屬選項（去冰、少糖、加大）'),
+              isComboPart: B('是不是套餐內含的品項'),
+              parentIndex: N('附屬選項或套餐內含品項所屬主品項在 items 陣列的索引（從 0 起）；主品項填 -1'),
+              categoryName: { type: SchemaType.STRING, format: 'enum', enum: catEnum, description: '這個品項的支出分類' },
             },
-            required: ['name', 'amount', 'categoryName'],
+            required: ['name', 'quantity', 'unitPrice', 'amount', 'taxFlag', 'isOption', 'isComboPart', 'parentIndex', 'categoryName'],
           },
         },
       },
-      required: ['isReceipt', 'totalAmount', 'merchant', 'paidAt', 'suggestedCategory', 'items'],
+      required: [
+        'isReceipt', 'docType', 'merchantName', 'merchantBranch', 'merchantTaxId', 'merchantAddress', 'merchantPhone', 'purchasedAt', 'printedAt',
+        'invoiceNo', 'randomCode', 'tradeSerial', 'machineNo', 'cashierNo', 'pageInfo', 'itemsSubtotal', 'salesAmount', 'taxAmount', 'discountAmount',
+        'serviceCharge', 'totalAmount', 'paidAmount', 'currency', 'paymentRaw', 'cardLast4', 'carrierType', 'carrierNo', 'donationCode', 'tableNo',
+        'guestCount', 'remark', 'confidence', 'rawText', 'suggestedCategory', 'items',
+      ],
     },
   };
 
   const prompt = [
-    '你是家庭記帳助理。請辨識這張收據／發票／帳單的內容。',
-    `- 支出分類只能從：${expenseNames.join('、')}；找不到對應就用「其他支出」。`,
-    '- totalAmount 取「應付總額／合計」，不是單一品項金額。',
-    '- items 盡量逐項列出每個有金額的品項（含各自分類），讓使用者可逐筆記帳。',
-    '- 如果圖片根本不是收據（例如風景照、人像），isReceipt 設 false。',
+    '你是家庭記帳助理。請完整辨識這張收據／發票，一張收據就是一筆消費，不要拆成多筆。',
+    `- 分類只能從：${expenseNames.join('、')}；找不到對應用「其他支出」。每個品項各自給分類（例如家樂福：食品歸餐飲、衛生紙歸生活）。`,
+    '- items 照收據順序列出每一行品項，0 元的也要列（套餐內含的主餐、薯條、飲料常是 0 元），附屬選項（去冰、甜度）也要列並指向所屬品項。',
+    '- totalAmount 是整張的合計；paidAmount 是實際付款金額。不要把單一品項當總額。',
+    '- 日期一律寫西元年；收據印民國年（例 115/11/15）請換成西元（2026-11-15）。年份看不清楚就照你看到的寫，程式會檢查。',
+    '- 付款方式照抄原文，不要改寫。載具號碼、隨機碼照抄（程式會遮罩，不會顯示）。',
+    '- 如果根本不是收據（風景照、人像、聊天截圖），isReceipt 設 false、items 空陣列。',
   ].join('\n');
 
   try {
+    const isPdf = mimeType === 'application/pdf';
     const { text } = await generateWithGemini({
-      purpose: 'receipt-ocr',
+      purpose: isPdf ? 'bill-pdf' : 'receipt-ocr',
       generationConfig,
-      parts: [prompt, { inlineData: { data: imageBuffer, mimeType } }],
-      binaryReason: 'image-ocr-needs-pixels',
+      parts: [prompt, { inlineData: { data: fileBuffer, mimeType } }],
+      binaryReason: isPdf ? 'pdf-not-yet-text-extracted' : 'image-ocr-needs-pixels',
     });
-    const parsed = JSON.parse(text) as {
-      isReceipt: boolean;
-      totalAmount: number;
-      merchant: string;
-      paidAt: string;
-      suggestedCategory: string;
-      items: { name: string; amount: number; categoryName?: string }[];
-    };
-
-    if (!parsed.isReceipt || !parsed.totalAmount || parsed.totalAmount <= 0) return null;
-
-    let suggestedCategory = parsed.suggestedCategory;
-    if (!expenseNames.includes(suggestedCategory)) suggestedCategory = '其他支出';
-
-    const items = (Array.isArray(parsed.items) ? parsed.items : [])
-      .filter((it) => it.amount && it.amount > 0)
-      .slice(0, 20)
-      .map((it) => ({
-        name: (it.name ?? '').trim(),
-        amount: Math.round(it.amount * 100) / 100,
-        categoryName: it.categoryName && expenseNames.includes(it.categoryName) ? it.categoryName : suggestedCategory,
-      }));
-
-    return {
-      totalAmount: Math.round(parsed.totalAmount * 100) / 100,
-      merchant: parsed.merchant?.trim() || undefined,
-      paidAt: /^\d{4}-\d{2}-\d{2}$/.test(parsed.paidAt) ? parsed.paidAt : undefined,
-      items,
-      suggestedCategory,
-    };
+    const parsed = JSON.parse(text) as RawReceipt;
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
-    logger.error({ error: errKind(err) }, 'parseReceiptImage failed');
+    logger.error({ error: errKind(err) }, 'parseReceiptDocument failed');
     return null;
   }
 }
@@ -253,7 +255,7 @@ export async function parseBillFile(
   fileBuffer: Buffer,
   mimeType: string,
   categories: CategoryHint[],
-): Promise<ParsedBillItem[] | null> {
+): Promise<ParsedBillItem[] | 'SINGLE_RECEIPT' | null> {
   const categoryNames = categories.map((c) => c.name);
   const expenseNames = categories.filter((c) => c.type === 'EXPENSE').map((c) => c.name);
   const incomeNames = categories.filter((c) => c.type === 'INCOME').map((c) => c.name);
@@ -267,6 +269,10 @@ export async function parseBillFile(
         isBill: {
           type: SchemaType.BOOLEAN,
           description: '這份檔案是否為帳單／對帳單／消費明細',
+        },
+        isSingleReceipt: {
+          type: SchemaType.BOOLEAN,
+          description: '這份檔案其實是「一張」發票／收據／購物明細（電子發票證明聯、網購訂單明細），不是列出多筆消費的月帳單',
         },
         transactions: {
           type: SchemaType.ARRAY,
@@ -284,7 +290,7 @@ export async function parseBillFile(
           },
         },
       },
-      required: ['isBill', 'transactions'],
+      required: ['isBill', 'isSingleReceipt', 'transactions'],
     },
   };
 
@@ -297,6 +303,7 @@ export async function parseBillFile(
     '- 略過小計、本期應繳總額、上期餘額、循環利息、繳款這類「彙總列」，只抓真正的單筆消費。',
     '- note 放商家名稱或品項。',
     '- 如果檔案不是帳單，isBill 設 false、transactions 空陣列。',
+    '- 如果檔案是一張發票／收據（一次消費，多個品項），isSingleReceipt 設 true（信用卡月帳單、水電瓦斯帳單是 false）。',
   ].join('\n');
 
   try {
@@ -309,9 +316,12 @@ export async function parseBillFile(
     });
     const parsed = JSON.parse(text) as {
       isBill: boolean;
+      isSingleReceipt?: boolean;
       transactions: { amount: number; type: string; categoryName: string; note: string; paidAt: string }[];
     };
 
+    // 一張發票／收據 → 交給收據流程（一張記成一筆、明細完整保存）；信用卡帳單維持逐筆
+    if (parsed.isSingleReceipt === true) return 'SINGLE_RECEIPT';
     if (!parsed.isBill || !Array.isArray(parsed.transactions)) return null;
 
     const items: ParsedBillItem[] = parsed.transactions

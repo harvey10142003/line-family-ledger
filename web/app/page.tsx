@@ -4,7 +4,9 @@ import { useEffect, useState, useCallback } from 'react';
 import type React from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { initLiff, getProfile } from '@/lib/liff';
-import { apiGet, apiDownload } from '@/lib/api';
+import { apiGet, apiDownload, apiGetResult, apiSendResult } from '@/lib/api';
+import { withTimeout, BootTimeoutError, bootTimeoutMessage } from '@/lib/boot';
+import { inviteCodeFromSearch, joinErrorText } from '@/lib/invite';
 import AccountsSection from '@/components/AccountsSection';
 import CreditCardsSection from '@/components/CreditCardsSection';
 import TransactionsSection from '@/components/TransactionsSection';
@@ -35,6 +37,8 @@ type Settlement = {
   transfers: { fromName: string; toName: string; amount: number }[];
 };
 
+type InviteResp = { family: { name: string; memberCount: number }; status: 'can_join' | 'already_joined' | 'already_in_family'; currentFamilyName?: string };
+
 type Tab = 'overview' | 'hub' | 'tx' | 'accounts' | 'more';
 
 const PIE_COLORS = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#f97316', '#14b8a6', '#a855f7', '#64748b'];
@@ -56,6 +60,14 @@ export default function Home() {
   const [me, setMe] = useState<MeResp | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
+  // 開機逾時（某些手機 initLiff／getProfile／第一次 API 一直不回）：顯示卡在哪一步＋重新載入
+  const [bootTimeout, setBootTimeout] = useState<BootTimeoutError | null>(null);
+  // 邀請連結 ?code=（或 liff.state 裡的 code）
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const [invite, setInvite] = useState<InviteResp | null>(null);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [joining, setJoining] = useState(false);
+  const [profileInfo, setProfileInfo] = useState<{ displayName: string; pictureUrl?: string } | null>(null);
 
   const [tab, setTab] = useState<Tab>('overview');
   const [month, setMonth] = useState(currentMonth());
@@ -74,13 +86,24 @@ export default function Home() {
   useEffect(() => {
     (async () => {
       try {
-        await initLiff();
-        const profile = await getProfile();
+        // liff.init 之前與之後各讀一次（LIFF 會把 ?code= 包進 liff.state，初始化後才導回）
+        const code0 = inviteCodeFromSearch(window.location.search);
+        await withTimeout(initLiff(), 'init');
+        const code = code0 ?? inviteCodeFromSearch(window.location.search);
+        setInviteCode(code);
+        const profile = await withTimeout(getProfile(), 'profile');
         if (!profile) return;
         setUserId(profile.userId);
-        setMe(await apiGet<MeResp>('/api/liff/me', profile.userId));
+        setProfileInfo({ displayName: profile.displayName, pictureUrl: profile.pictureUrl });
+        setMe(await withTimeout(apiGet<MeResp>('/api/liff/me', profile.userId), 'me'));
+        if (code) {
+          const inv = await withTimeout(apiGetResult<InviteResp & { code?: string }>(`/api/liff/invite?code=${encodeURIComponent(code)}`), 'me');
+          if (inv.ok) setInvite(inv.data);
+          else setInviteError(joinErrorText(inv.data?.code));
+        }
       } catch (e: any) {
-        setError(e?.message ?? String(e));
+        if (e instanceof BootTimeoutError) setBootTimeout(e);
+        else setError(e?.message ?? String(e));
       } finally {
         setLoading(false);
       }
@@ -112,14 +135,53 @@ export default function Home() {
     try { await apiDownload(`/api/liff/export?month=${month}`, userId, `ledger-${month}.csv`); } catch (e: any) { setError(e?.message ?? String(e)); }
   };
 
+  const joinInvite = async () => {
+    if (!inviteCode) return;
+    setJoining(true);
+    setInviteError(null);
+    try {
+      const r = await apiSendResult<any>('POST', '/api/liff/join', { code: inviteCode, displayName: profileInfo?.displayName, pictureUrl: profileInfo?.pictureUrl });
+      if (r.ok) {
+        setMe(r.data as MeResp);
+        setInvite(null);
+      } else setInviteError(joinErrorText(r.data?.code, r.data?.familyName));
+    } catch (e: any) {
+      setInviteError(e?.message ?? String(e));
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  if (bootTimeout) {
+    const m = bootTimeoutMessage(bootTimeout);
+    return (
+      <main className="mx-auto max-w-md space-y-3 p-6">
+        <h1 className="text-lg font-bold">{m.title}</h1>
+        <p className="text-sm text-gray-600">{m.detail}</p>
+        <button onClick={() => window.location.reload()} className="w-full rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white">重新載入</button>
+      </main>
+    );
+  }
   if (loading) return <main className="p-6 text-gray-500">載入中…</main>;
   if (error) return <main className="p-6 text-red-600">錯誤：{error}</main>;
   if (!me) return <main className="p-6">未登入</main>;
   if (!me.joined)
     return (
-      <main className="p-6 space-y-3">
-        <h1 className="text-xl font-bold">尚未加入任何家庭</h1>
-        <p className="text-gray-600">請回 LINE 對話框，建立或加入一個家庭。</p>
+      <main className="mx-auto max-w-md space-y-3 p-6">
+        {invite && invite.status === 'can_join' ? (
+          <section className="space-y-3 rounded-lg bg-white p-5 shadow-sm">
+            <h1 className="text-lg font-bold">加入「{invite.family.name}」家庭？</h1>
+            <p className="text-sm text-gray-600">家人邀請你一起記帳（目前 {invite.family.memberCount} 人）。加入後可以看到全家共同的帳，個人帳戶仍依各自的設定。</p>
+            <button onClick={joinInvite} disabled={joining} className="w-full rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{joining ? '加入中…' : '確認加入'}</button>
+            {inviteError && <p className="text-sm text-red-600">{inviteError}</p>}
+          </section>
+        ) : (
+          <>
+            <h1 className="text-xl font-bold">尚未加入任何家庭</h1>
+            {inviteError && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-600">{inviteError}</p>}
+            <p className="text-gray-600">請回 LINE 對話框，建立或加入一個家庭。</p>
+          </>
+        )}
       </main>
     );
 
@@ -157,6 +219,10 @@ export default function Home() {
       )}
 
       <main className="mx-auto max-w-3xl space-y-4 px-4 py-4">
+        {/* 已在家庭又點了別的家庭的邀請連結 */}
+        {invite && invite.status === 'already_in_family' && (
+          <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{joinErrorText('already_in_family', invite.currentFamilyName)}（邀請你的是「{invite.family.name}」）</p>
+        )}
         {/* ===== 總覽 ===== */}
         {tab === 'overview' && (
           <>

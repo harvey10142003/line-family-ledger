@@ -84,3 +84,30 @@ export async function apiSendResult<T = any>(method: 'POST' | 'PUT' | 'PATCH', p
   }
   return { ok: res.ok, status: res.status, data };
 }
+
+// GET 也要讀錯誤代碼的（邀請連結：家庭碼錯、已在別的家庭）：4xx 不丟錯。401 照樣走重登。
+export async function apiGetResult<T = any>(path: string): Promise<{ ok: boolean; status: number; data: T }> {
+  const res = await fetch(`${API_BASE}${path}`, { headers: authHeaders() });
+  if (res.status === 401) {
+    reloginOnce();
+    throw new LiffSessionExpiredError();
+  }
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+// 需要帶 ID token 的圖片（收據原圖）：fetch 成 blob 再給 <img>。回 null＝沒有圖或已過期。
+export async function apiBlobUrl(path: string): Promise<string | null> {
+  const res = await fetch(`${API_BASE}${path}`, { headers: authHeaders() });
+  if (res.status === 401) {
+    reloginOnce();
+    throw new LiffSessionExpiredError();
+  }
+  if (!res.ok) return null;
+  return URL.createObjectURL(await res.blob());
+}

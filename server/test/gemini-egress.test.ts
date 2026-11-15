@@ -188,7 +188,7 @@ test('閘道：收據圖片照送（寫明原因），文字提示仍有遮；lo
   });
   const logs = captureLogs();
   try {
-    await gem.parseReceiptImage(Buffer.alloc(1234, 1), 'image/jpeg', [{ name: '餐飲', type: 'EXPENSE' }]);
+    await gem.parseReceiptDocument(Buffer.alloc(1234, 1), 'image/jpeg', [{ name: '餐飲', type: 'EXPENSE' }]);
   } finally {
     logs.restore();
     restore();

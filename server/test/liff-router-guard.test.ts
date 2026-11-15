@@ -18,7 +18,8 @@ test('/api/liff：auth → /me → requireMember → 其他全部路由', async 
 
   const routes = stack.map((l, i) => ({ i, path: l.route?.path as string | undefined })).filter((x) => x.path);
   const before = routes.filter((x) => x.i < guardIdx).map((x) => x.path);
-  assert.deepEqual(before, ['/me'], '只有 /me 可以在 requireMember 前面');
+  // /invite、/join：邀請連結（尚未加入家庭的人要能用；只靠 ID token 身分，不碰任何家庭資料）
+  assert.deepEqual(before, ['/me', '/invite', '/join'], '只有 /me 與邀請連結兩支可以在 requireMember 前面');
   const after = routes.filter((x) => x.i > guardIdx);
   assert.ok(after.length >= 25, `requireMember 後面的路由數 ${after.length}`);
 });

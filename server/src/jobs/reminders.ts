@@ -71,7 +71,7 @@ async function pushMessages(memberLineIds: string[], messages: any[]): Promise<v
 }
 
 // 月報 Flex 圖卡
-function buildMonthlyFlex(familyName: string, month: string, s: { totalExpense: number; totalIncome: number; byCategory: { name: string; icon: string | null; type: string; amount: number }[] }) {
+export function buildMonthlyFlex(familyName: string, month: string, s: { totalExpense: number; totalIncome: number; byCategory: { name: string; icon: string | null; type: string; amount: number }[] }) {
   const net = Math.round((s.totalIncome - s.totalExpense) * 100) / 100;
   const top = s.byCategory.filter((c) => c.type === 'EXPENSE').slice(0, 5);
   const maxAmt = Math.max(1, ...top.map((c) => c.amount));

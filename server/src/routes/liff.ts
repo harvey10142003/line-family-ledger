@@ -1,6 +1,7 @@
 import { Router, type RequestHandler, type Response } from 'express';
 import { prisma } from '../prisma';
-import { getMonthlySummary, getMonthlyTransactions, getSettlement, getTrend } from '../services/transaction';
+import { getMonthlySummary, getMonthlyTransactions, getSettlement, getTrend, exportRowsBySlice } from '../services/transaction';
+import { getReceiptDetail, getReceiptImageMessageId, updateReceiptItems, receiptCategoryOps, receiptReallocateOps, ReceiptEditError } from '../services/receipt';
 import { getSavingsGoals, createSavingsGoal, updateSavingsGoal, adjustSaved, deleteSavingsGoal } from '../services/savings';
 import { getBudgets, setBudget, getBudgetStatus } from '../services/budget';
 import { getAccountsWithBalances, createAccount, updateAccount } from '../services/account';
@@ -37,6 +38,7 @@ import {
   writeAudit,
   type AuditEvent,
 } from '../services/audit';
+import { getInvitePreview, joinFamilyByInvite, normalizeFamilyCode } from '../services/family';
 import { getLegalNameStatus, LegalNameInputError, setLegalName } from '../services/legal-name';
 import { FieldKeyError } from '../lib/field-crypto';
 
@@ -159,6 +161,34 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       family: { id: member.family.id, name: member.family.name, code: member.family.familyCode },
       member: { id: member.id, role: member.role, displayName: member.displayName },
     });
+  });
+
+  // 邀請連結（尚未加入家庭也能用，所以在 requireMember 前面）：預覽家庭名稱、按確認加入。
+  // 身分一律取 ID token 的 sub；前端只送顯示名稱（給家人看的暱稱）與頭像網址。
+  r.get('/invite', async (req, res) => {
+    const code = normalizeFamilyCode(req.query.code);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!code) return res.status(400).json({ error: 'invalid code', code: 'invalid_code' });
+    const preview = await getInvitePreview(code);
+    if (!preview) return res.status(404).json({ error: 'family not found', code: 'not_found' });
+    const mine = await resolveMember(authedLineUserId(res));
+    return res.json({
+      family: { name: preview.name, memberCount: preview.memberCount },
+      status: !mine ? 'can_join' : mine.familyId === preview.familyId ? 'already_joined' : 'already_in_family',
+      ...(mine && mine.familyId !== preview.familyId ? { currentFamilyName: mine.family.name } : {}),
+    });
+  });
+
+  r.post('/join', async (req, res) => {
+    const b = (req.body ?? {}) as { code?: unknown; displayName?: unknown; pictureUrl?: unknown };
+    const displayName = typeof b.displayName === 'string' && b.displayName.trim() ? b.displayName.trim().slice(0, 50) : 'LINE 使用者';
+    const avatarUrl = typeof b.pictureUrl === 'string' && /^https:\/\/[a-z0-9.-]*line-scdn\.net\//i.test(b.pictureUrl) ? b.pictureUrl.slice(0, 500) : undefined;
+    const r2 = await joinFamilyByInvite({ rawCode: b.code, lineUserId: authedLineUserId(res), displayName, avatarUrl });
+    if (!r2.ok) {
+      const status = r2.error === 'invalid_code' ? 400 : r2.error === 'not_found' ? 404 : 409;
+      return res.status(status).json({ error: r2.error, code: r2.error, ...(r2.familyName ? { familyName: r2.familyName } : {}) });
+    }
+    return res.json({ joined: true, family: { id: r2.family.id, name: r2.family.name, code: r2.family.familyCode }, member: { id: r2.member.id, role: r2.member.role, displayName: r2.member.displayName } });
   });
 
   r.use(requireMember);
@@ -774,8 +804,14 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       return fail(res, err);
     }
 
+    // 收據明細跟著改：整筆改分類＝明細全改成該分類；改總額＝明細依新總額重新分攤
+    const itemOps = [
+      ...(typeof data.categoryId === 'string' ? await receiptCategoryOps(req.params.id, data.categoryId) : []),
+      ...(typeof data.amount === 'number' ? await receiptReallocateOps(req.params.id, data.amount) : []),
+    ];
     await prisma.$transaction([
       prisma.transaction.update({ where: { id: req.params.id }, data }),
+      ...itemOps,
       auditCreateOp({
         familyId: member.familyId,
         actorMemberId: member.id,
@@ -788,6 +824,56 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       }),
     ]);
     return res.json({ ok: true });
+  });
+
+  // 收據明細（記帳簿點開一筆）：看不到明細 404；隨機碼不回、載具只回遮罩
+  r.get('/transactions/:id/receipt', async (req, res) => {
+    const { scope } = ctx(res);
+    try {
+      const detail = await getReceiptDetail(scope, req.params.id);
+      await recordPersonalViews({ scope, channel: 'LIFF', targetType: 'TRANSACTION', targetId: req.params.id, owners: [txSubject(scope, detail.transaction)], detail: { view: 'receipt' } });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(detail);
+    } catch (err) {
+      return fail(res, err);
+    }
+  });
+
+  // 收據原圖（LINE 保存一段時間；過期回 410）
+  r.get('/transactions/:id/receipt/image', async (req, res) => {
+    const { scope } = ctx(res);
+    let messageId: string | null;
+    try {
+      messageId = await getReceiptImageMessageId(scope, req.params.id);
+    } catch (err) {
+      return fail(res, err);
+    }
+    if (!messageId) return res.status(404).json({ error: 'no image', code: 'no_image' });
+    try {
+      // 延遲載入：line/client 開機就要 LINE 金鑰，路由測試不該因此要設 env
+      const { lineBlobClient } = await import('../line/client');
+      const stream = (await lineBlobClient.getMessageContent(messageId)) as unknown as NodeJS.ReadableStream;
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      for await (const chunk of stream) res.write(chunk);
+      return res.end();
+    } catch {
+      if (res.headersSent) return res.end();
+      return res.status(410).json({ error: 'image expired', code: 'image_expired' });
+    }
+  });
+
+  // 逐項改明細：body { items: [{ id, categoryId?, name?, amount? }] }。改完依交易金額重新分攤
+  r.patch('/transactions/:id/receipt-items', async (req, res) => {
+    const { member, scope } = ctx(res);
+    const items = (req.body ?? {}).items;
+    if (!Array.isArray(items) || items.length === 0 || items.length > 200) return res.status(400).json({ error: 'items required' });
+    try {
+      return res.json(await updateReceiptItems(scope, member.id, req.params.id, items));
+    } catch (err) {
+      if (err instanceof ReceiptEditError) return res.status(err.status).json({ error: err.message, code: err.code });
+      return fail(res, err);
+    }
   });
 
   // 刪除一筆交易 — D10
@@ -830,7 +916,8 @@ export function buildLiffRouter(auth: RequestHandler): Router {
     await recordPersonalViews({ scope, channel: 'LIFF', targetType: 'EXPORT', owners: items.map((t) => txSubject(scope, t)), detail: { month }, dedupe: false });
 
     // 每一格走 lib/csv.ts（MED-2 防公式注入：=HYPERLINK 之類加 '、字串一律加引號、金額數字不動）
-    const csv = ledgerExportCsv(items);
+    // 分類以品項為單位（11-15）：跨分類的收據拆成每個分類一列，金額加總仍＝實付
+    const csv = ledgerExportCsv(exportRowsBySlice(items));
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="ledger-${month}.csv"`);
