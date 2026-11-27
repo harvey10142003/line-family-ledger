@@ -375,7 +375,7 @@ test('復原新增：期間已有交易就拒絕、帳戶不被停用', { skip: 
   const undo = button('復原');
   const a = await acct('保險箱');
   const cat = await prisma.category.findFirst({ where: { familyId: FAM } });
-  await prisma.transaction.create({ data: { familyId: FAM, memberId: SHARK, categoryId: cat.id, accountId: a.id, amount: 10, note: 't', source: 'TEXT' } });
+  await prisma.transaction.create({ data: { familyId: FAM, memberId: SHARK, categoryId: cat.id, accountId: a.id, amount: 10, note: 't', paidAt: new Date(), source: 'TEXT' } });
   await press('shark', undo);
   assert.match(lastText(), /已經有記帳或轉帳紀錄/);
   assert.equal((await acct('保險箱')).isArchived, false);
