@@ -18,6 +18,7 @@ export type AuditAction =
   | 'VIEW_PERSONAL'
   | 'EDIT'
   | 'DELETE'
+  | 'CREATE'
   | 'UNDO'
   | 'CONFIRM'
   | 'REJECT'

@@ -140,6 +140,80 @@ export async function parseLedgerText(
   }
 }
 
+// 對話改設定（chat-settings 規格 2026-11-27）：只判斷意圖與抓欄位原文。
+// 名稱是否合法、類型對照、金額、帳戶比對、權限，全部由程式做（lib/chat-settings.ts）。
+// 送出前必須先遮罩（lib/mask.ts）。回 null＝Gemini 失敗。
+export type SettingsParseRaw = {
+  intent: 'ADD_ACCOUNT' | 'RENAME_ACCOUNT' | 'OTHER_SETTING' | 'NOT_SETTING';
+  accountNameText: string; // 新增帳戶：新帳戶的名稱原文
+  typeText: string; // 新增帳戶：類型原文（銀行、現金、電子支付…），沒說空字串
+  currencyText: string; // 幣別原文，台幣或沒說空字串
+  openingBalanceText: string; // 期初餘額那段原文（含單位，例如「5萬」），沒說空字串
+  ownerText: string; // 歸屬原文：「我的」「個人」「Apple 的」「共同」，沒說空字串
+  targetText: string; // 改名：要改的舊帳戶原文
+  newNameText: string; // 改名：新名稱原文
+};
+
+export async function parseSettingsText(maskedText: string, hints: { accountNames?: string[]; memberNames?: string[] } = {}): Promise<SettingsParseRaw | null> {
+  const str = (description: string) => ({ type: SchemaType.STRING, description });
+  const generationConfig: GenerationConfig = {
+    temperature: 0,
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: SchemaType.OBJECT,
+      properties: {
+        intent: { type: SchemaType.STRING, format: 'enum', enum: ['ADD_ACCOUNT', 'RENAME_ACCOUNT', 'OTHER_SETTING', 'NOT_SETTING'] },
+        accountNameText: str('新增帳戶時，新帳戶名稱的原文（不含「帳戶」「新增」等字），沒有空字串'),
+        typeText: str('帳戶類型原文（現金、銀行、電子支付、定存、證券…），使用者沒說空字串，不要自己猜'),
+        currencyText: str('幣別原文（美金、日圓），台幣或沒說空字串'),
+        openingBalanceText: str('期初餘額那一段原文（照抄含單位，例如「5萬」「期初 3000」），沒說空字串；不要自己算數字'),
+        ownerText: str('歸屬原文：「我的」「個人」「Apple 的」「共同」「家人共用」，沒說空字串'),
+        targetText: str('改名時，要被改的舊帳戶原文，沒有空字串'),
+        newNameText: str('改名時，新名稱原文，沒有空字串'),
+      },
+      required: ['intent', 'accountNameText', 'typeText', 'currencyText', 'openingBalanceText', 'ownerText', 'targetText', 'newNameText'],
+    },
+  };
+  const prompt = [
+    '你是家庭記帳助理，只負責判斷使用者這句話是不是「改設定」的指令，並把欄位原文抓出來。不要換算數字、不要猜沒說的欄位、不要改寫原文。',
+    '',
+    '意圖：',
+    '- ADD_ACCOUNT：新增、建立、開一個帳戶（例如「幫我新增玉山銀行帳戶」「開一個現金帳戶叫零用金」）。',
+    '- RENAME_ACCOUNT：把某個既有帳戶改名（例如「把台新改名叫台新薪轉」）。',
+    '- OTHER_SETTING：其他設定指令（停用／刪除帳戶、改類型、改預算、新增分類、信用卡…），但不是上面兩種。',
+    '- NOT_SETTING：記帳、轉帳、閒聊、問問題，或根本不是設定指令。',
+    '',
+    hints.memberNames?.length ? `家庭成員：${hints.memberNames.join('、')}（「我」＝說話的人）。` : '',
+    hints.accountNames?.length ? `家庭現有帳戶名稱（只當參考，原文照抄使用者寫的）：${hints.accountNames.join('、')}` : '',
+    '句子裡的 [卡號末4:1234]、[帳號末4:1234] 是遮罩過的號碼，不要放進名稱。',
+    '',
+    `使用者輸入：「${maskedText}」`,
+  ]
+    .filter((x) => x !== '')
+    .join('\n');
+  try {
+    const { text } = await generateWithGemini({ purpose: 'chat-settings', generationConfig, parts: [prompt] });
+    const p = JSON.parse(text) as Partial<SettingsParseRaw>;
+    if (!p || typeof p !== 'object') return null;
+    const s = (v: unknown) => (typeof v === 'string' ? v : '');
+    const intent = p.intent === 'ADD_ACCOUNT' || p.intent === 'RENAME_ACCOUNT' || p.intent === 'OTHER_SETTING' ? p.intent : 'NOT_SETTING';
+    return {
+      intent,
+      accountNameText: s(p.accountNameText),
+      typeText: s(p.typeText),
+      currencyText: s(p.currencyText),
+      openingBalanceText: s(p.openingBalanceText),
+      ownerText: s(p.ownerText),
+      targetText: s(p.targetText),
+      newNameText: s(p.newNameText),
+    };
+  } catch (err) {
+    // 只記錯誤類型，不記使用者原句
+    logger.error({ error: errKind(err) }, 'parseSettingsText failed');
+    return null;
+  }
+}
+
 // 收據／發票辨識（11-15 改版：一張記成一筆）。回「完整結構」：表頭＋全部明細（0 元、套餐內含、附屬選項都要）＋
 // 付款方式原文＋發票號碼。數字、日期合理性、遮罩、分攤、分類退回都由程式做（lib/receipt.ts normalizeReceipt），
 // 這裡只組 prompt／schema 並把 JSON 原樣交回。圖片與 PDF 是二進位、沒辦法先遮罩（gateway 會記 binaryReason）。

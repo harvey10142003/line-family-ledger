@@ -4,6 +4,7 @@ import { findMemberByLineId } from '../../services/family';
 import { handlePendingInput } from './postback';
 import { sendOnboardingMenu } from './follow';
 import { handleLedgerText, handleLedgerPendingText } from './text-ledger';
+import { handleSettingsText } from './chat-settings';
 
 // 用戶可能用這些字眼叫出選單
 const MENU_TRIGGERS = new Set([
@@ -46,6 +47,9 @@ export async function handleTextMessage(
     });
     return;
   }
+
+  // 對話改設定（新增帳戶、改帳戶名稱）：有進行中的草稿先當答覆；像設定指令才花一次 AI，其餘直接走記帳
+  if (await handleSettingsText(member, event.replyToken, text)) return;
 
   // 改金額等「等你輸入」的狀態（轉帳確認卡上的按鈕）
   if (await handleLedgerPendingText(userId, event.replyToken, text)) return;

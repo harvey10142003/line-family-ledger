@@ -15,7 +15,7 @@ import { countMaskTokens, maskSensitive, type MaskCounts } from '../lib/mask';
 
 export { SchemaType };
 
-export type GeminiPurpose = 'text-ledger' | 'receipt-ocr' | 'bill-pdf' | 'document-text' | 'passbook-ocr';
+export type GeminiPurpose = 'text-ledger' | 'receipt-ocr' | 'bill-pdf' | 'document-text' | 'passbook-ocr' | 'chat-settings';
 
 export type GeminiPart = string | { inlineData: { data: Buffer; mimeType: string } };
 
