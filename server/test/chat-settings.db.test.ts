@@ -51,6 +51,7 @@ const G: Record<string, any> = {
   '新增美金銀行帳戶 Wise': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: 'Wise', typeText: '銀行', currencyText: '美金' },
   '新增 假帳戶 銀行 期初很多': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '假帳戶', typeText: '銀行', openingBalanceText: '期初很多' },
   '新增 星辰 帳戶': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '星辰' },
+  '新增 保險箱 帳戶': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '保險箱' },
   '新增 逾時 帳戶': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '逾時' },
   '新增 幻覺帳戶': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '不在原句的名字', typeText: '銀行' },
   '把國泰活存改名叫國泰薪轉': { ...blank, intent: 'RENAME_ACCOUNT', targetText: '國泰活存', newNameText: '國泰薪轉' },
@@ -366,4 +367,16 @@ test('遮罩：送 AI 的句子不含卡號末四碼以外的敏感號碼', { sk
   await say('shark', '取消');
   assert.ok(seen.length > before - 1);
   for (const s of seen) assert.ok(!/\d{10,}/.test(s), '送出的句子沒有長串數字');
+});
+
+test('復原新增：期間已有交易就拒絕、帳戶不被停用', { skip: SKIP }, async () => {
+  await say('shark', '新增 保險箱 帳戶');
+  await press('shark', button('確認新增'));
+  const undo = button('復原');
+  const a = await acct('保險箱');
+  const cat = await prisma.category.findFirst({ where: { familyId: FAM } });
+  await prisma.transaction.create({ data: { familyId: FAM, memberId: SHARK, categoryId: cat.id, accountId: a.id, amount: 10, note: 't', source: 'TEXT' } });
+  await press('shark', undo);
+  assert.match(lastText(), /已經有記帳或轉帳紀錄/);
+  assert.equal((await acct('保險箱')).isArchived, false);
 });

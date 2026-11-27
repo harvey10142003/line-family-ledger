@@ -95,3 +95,9 @@ test('名稱衝突：含停用、含別名、全半形與「銀行」「帳戶�
   assert.equal(findNameConflict('國泰', accts), null);
   assert.equal(findNameConflict('玉山銀行', accts, 'a1'), null, '改名時排除自己');
 });
+
+test('名稱：英文小寫 s 不會被當空白換掉（Esun、Costco）', () => {
+  assert.equal(cleanAccountName('Esun'), 'Esun');
+  assert.deepEqual(checkAccountName('Esun Bank'), { ok: true, name: 'Esun Bank' });
+  assert.deepEqual(checkAccountName('Costco  家用'), { ok: true, name: 'Costco 家用' });
+});

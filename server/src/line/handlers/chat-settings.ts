@@ -61,6 +61,13 @@ const undos = new Map<string, UndoInfo>(); // key: undo id
 
 const newId = () => randomBytes(4).toString('hex');
 
+// 寫入新的復原資訊時順手清掉過期的（只在讀時才刪的話，沒人按復原的項目會一直留著）
+function putUndo(u: UndoInfo): void {
+  const t = clock().getTime();
+  for (const [k, v] of undos) if (t - v.at > UNDO_TTL_MS) undos.delete(k);
+  undos.set(u.id, u);
+}
+
 function getDraft(userId: string): Draft | undefined {
   const d = drafts.get(userId);
   if (d && clock().getTime() - d.at > DRAFT_TTL_MS) {
@@ -488,7 +495,7 @@ async function execute(member: Member, replyToken: string, d: Draft): Promise<bo
         detail: { via: 'chat', fields: ['name', 'type', 'openingBalance', 'owner'], type: x.type },
       });
       const u: UndoInfo = { id: newId(), familyId: member.familyId, memberId: member.id, at: clock().getTime(), op: 'ADD', accountId: acc.id };
-      undos.set(u.id, u);
+      putUndo(u);
       await reply(replyToken, [text(`已新增帳戶「${acc.name}」（${typeLabel(acc.type)}，${x.personal ? '我個人' : '共同'}）。`, items(qr('復原', `action=cs_undo&u=${u.id}`, '復原剛剛的新增')))]);
       return true;
     }
@@ -517,7 +524,7 @@ async function execute(member: Member, replyToken: string, d: Draft): Promise<bo
       detail: { via: 'chat', fields: ['name'] },
     });
     const u: UndoInfo = { id: newId(), familyId: member.familyId, memberId: member.id, at: clock().getTime(), op: 'RENAME', accountId: acc.id, oldName: acc.name, newName: x.newName };
-    undos.set(u.id, u);
+    putUndo(u);
     await reply(replyToken, [text(`已把「${acc.name}」改名為「${x.newName}」。`, items(qr('復原', `action=cs_undo&u=${u.id}`, '復原剛剛的改名')))]);
     return true;
   } catch (err) {
@@ -552,15 +559,21 @@ async function onUndo(member: Member, replyToken: string, undoId: string): Promi
     return true;
   }
   if (u.op === 'ADD') {
-    const [txs, trs] = await Promise.all([
-      prisma.transaction.count({ where: { accountId: acc.id } }),
-      prisma.transfer.count({ where: { OR: [{ fromAccountId: acc.id }, { toAccountId: acc.id }] } }),
-    ]);
-    if (txs + trs > 0) {
+    // 數交易與停用放同一個交易、鎖住帳戶那一列：數完到停用之間不會有人把紀錄記進來
+    const archived = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Account" WHERE id = ${acc.id} FOR UPDATE`;
+      const [txs, trs] = await Promise.all([
+        tx.transaction.count({ where: { accountId: acc.id } }),
+        tx.transfer.count({ where: { OR: [{ fromAccountId: acc.id }, { toAccountId: acc.id }] } }),
+      ]);
+      if (txs + trs > 0) return false;
+      await tx.account.update({ where: { id: acc.id }, data: { isArchived: true } });
+      return true;
+    });
+    if (!archived) {
       await reply(replyToken, [text(`「${acc.name}」已經有記帳或轉帳紀錄，不能直接復原（避免弄丟資料）。要停用請到記帳簿。`)]);
       return true;
     }
-    await prisma.account.update({ where: { id: acc.id }, data: { isArchived: true } });
     await recordAudit({ familyId: member.familyId, actorMemberId: member.id, channel: 'LINE', action: 'UNDO', targetType: 'ACCOUNT', targetId: acc.id, subjectMemberId: acc.ownerMemberId, detail: { via: 'chat', undid: 'ADD' } });
     await reply(replyToken, [text(`已復原：帳戶「${acc.name}」已停用（沒有硬刪）。之後要用同名帳戶請到記帳簿啟用。`)]);
     return true;
