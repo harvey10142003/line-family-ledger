@@ -667,3 +667,34 @@ model AuditLog {
   @@index([subjectMemberId, createdAt])
   @@index([actorMemberId, createdAt])
 }
+
+// ===== 對話改設定 P1：待對方確認的設定變更（D18）=====
+// expand-contract 第一步：只新增這張表與列舉，不動任何舊表舊欄；舊版程式不認得它也不受影響（回退安全）。
+// 動到「別人的個人帳戶」的設定變更（對話說「幫 Apple 新增個人帳戶」「把 Apple 的 XX 改名／停用」）先寫在這裡，
+// 對方本人在 LINE 按確認才生效；拒絕或 24 小時沒回就作廢。沒有外鍵（同 AuditLog），避免成員或家庭刪除被它擋住。
+// payload 只放套用時需要的值（名稱、類型、期初），稽核表仍只存 id 與欄位名。
+enum SettingRequestStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+  EXPIRED
+  CANCELLED // 對方按了確認但套用時檢查沒過（帳戶已不在、名稱被占用…）
+}
+
+model SettingChangeRequest {
+  id                String               @id @default(cuid())
+  familyId          String
+  requesterMemberId String
+  targetMemberId    String // 要按確認的人（個人帳戶的主人）
+  op                String // ADD_ACCOUNT | RENAME_ACCOUNT | DEACTIVATE_ACCOUNT | ACTIVATE_ACCOUNT
+  accountId         String? // 既有帳戶的操作才有
+  payload           Json // { name?, type?, opening? }
+  status            SettingRequestStatus @default(PENDING)
+  createdAt         DateTime             @default(now())
+  expiresAt         DateTime // 建立後 24 小時
+  resolvedAt        DateTime?
+
+  @@index([familyId, status])
+  @@index([targetMemberId, status])
+  @@index([status, expiresAt])
+}

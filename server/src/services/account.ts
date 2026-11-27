@@ -23,7 +23,8 @@ export async function ensureDefaultAccounts(familyId: string): Promise<void> {
     data: { isArchived: true },
   });
   // 確保有「電子錢包」帳戶（舊家庭在 EPAYMENT 出現前種的補一個）
-  const hasEpayment = await prisma.account.findFirst({ where: { familyId, type: 'EPAYMENT', isArchived: false } });
+  // 含已停用的：使用者停用了唯一的電子錢包帳戶，不要又補一個（同名會撞 [familyId, name] 唯一鍵，之後每次載入帳戶都會丟錯）
+  const hasEpayment = await prisma.account.findFirst({ where: { familyId, type: 'EPAYMENT' } });
   if (!hasEpayment) {
     const max = await prisma.account.aggregate({ where: { familyId }, _max: { sortOrder: true } });
     await prisma.account.create({

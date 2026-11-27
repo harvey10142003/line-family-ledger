@@ -34,6 +34,8 @@ export type AuditTargetType =
   | 'TRANSFER'
   | 'TRANSFER_LIST'
   | 'ACCOUNT'
+  | 'CATEGORY'
+  | 'SETTING_REQUEST'
   | 'CREDIT_CARD'
   | 'CARD_STATEMENT'
   | 'LIABILITY'

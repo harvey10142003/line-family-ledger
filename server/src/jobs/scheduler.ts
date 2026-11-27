@@ -4,6 +4,7 @@ import { sendMonthlySummaries, sendWeeklyBudgetDigests, sendCreditCardDueReminde
 import { postDueRecurring } from '../services/recurring';
 import { runMonthlySnapshots } from '../services/net-worth';
 import { notifyExpiredTransfers } from './transfer-confirm';
+import { notifyExpiredSettingRequests } from './setting-request-expire';
 import { syncFxRates } from '../services/fx';
 
 const TZ = 'Asia/Taipei';
@@ -75,6 +76,15 @@ export function startSchedulers(): void {
     '5 * * * *',
     () => {
       notifyExpiredTransfers().catch((err) => logger.error({ err }, 'transfer expire job failed'));
+    },
+    { timezone: TZ },
+  );
+
+  // 每小時第 35 分：對話改設定待對方確認超過 24 小時 → 作廢並通知發起人（D18）
+  cron.schedule(
+    '35 * * * *',
+    () => {
+      notifyExpiredSettingRequests().catch((err) => logger.error({ err }, 'setting request expire job failed'));
     },
     { timezone: TZ },
   );

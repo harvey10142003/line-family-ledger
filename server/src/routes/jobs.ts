@@ -3,6 +3,7 @@ import { sendMonthlySummaries, sendWeeklyBudgetDigests, sendCreditCardDueReminde
 import { postDueRecurring } from '../services/recurring';
 import { runMonthlySnapshots } from '../services/net-worth';
 import { notifyExpiredTransfers } from '../jobs/transfer-confirm';
+import { notifyExpiredSettingRequests } from '../jobs/setting-request-expire';
 import { logger } from '../logger';
 import { syncFxRates } from '../services/fx';
 
@@ -37,6 +38,9 @@ jobsRouter.post('/:task', async (req, res) => {
     }
     if (task === 'transfer-expire') {
       return res.json({ task, ...(await notifyExpiredTransfers()) });
+    }
+    if (task === 'setting-request-expire') {
+      return res.json({ task, ...(await notifyExpiredSettingRequests()) });
     }
     if (task === 'fx-sync') {
       return res.json({ task, ...(await syncFxRates()) });

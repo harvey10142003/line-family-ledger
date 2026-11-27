@@ -38,6 +38,7 @@ import {
   writeAudit,
   type AuditEvent,
 } from '../services/audit';
+import { createCategory, renameCategory, CategoryError } from '../services/categories';
 import { getInvitePreview, joinFamilyByInvite, normalizeFamilyCode } from '../services/family';
 import { getLegalNameStatus, LegalNameInputError, setLegalName } from '../services/legal-name';
 import { FieldKeyError } from '../lib/field-crypto';
@@ -89,6 +90,7 @@ const requireMember: RequestHandler = async (_req, res, next) => {
 // 權限錯誤 → 403／404；其他沿用舊行為 400
 function fail(res: Response, err: unknown) {
   if (err instanceof AccessError) return res.status(err.status).json({ error: err.message, code: err.code });
+  if (err instanceof CategoryError) return res.status(err.code === 'NOT_FOUND' ? 404 : err.code === 'DUPLICATE' ? 409 : 400).json({ error: err.message, code: err.code });
   if (err instanceof TransferRuleError) return res.status(err.status).json({ error: err.message, code: err.code, ...(err.detail ? { detail: err.detail } : {}) });
   return res.status(400).json({ error: String(err) });
 }
@@ -707,6 +709,34 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       select: { id: true, name: true, icon: true, type: true },
     });
     return res.json({ categories: cats });
+  });
+
+  // 新增分類（家庭共用，沒有個人分類；對話改設定 P1 也走同一個 service）
+  r.post('/categories', async (req, res) => {
+    const c = ctx(res);
+    const b = (req.body ?? {}) as { name?: unknown; type?: unknown };
+    if (typeof b.name !== 'string') return res.status(400).json({ error: 'name required' });
+    try {
+      const cat = await createCategory({ familyId: c.member.familyId, name: b.name, type: b.type as 'EXPENSE' | 'INCOME' });
+      await recordAudit({ familyId: c.member.familyId, actorMemberId: c.member.id, channel: 'LIFF', action: 'CREATE', targetType: 'CATEGORY', targetId: cat.id, detail: { fields: ['name', 'type'], type: cat.type } });
+      return res.json({ id: cat.id, name: cat.name, icon: cat.icon, type: cat.type });
+    } catch (err) {
+      return fail(res, err);
+    }
+  });
+
+  // 分類改名（其他支出／其他收入不能改；同名 409）
+  r.put('/categories/:id', async (req, res) => {
+    const c = ctx(res);
+    const b = (req.body ?? {}) as { name?: unknown };
+    if (typeof b.name !== 'string') return res.status(400).json({ error: 'name required' });
+    try {
+      const cat = await renameCategory({ familyId: c.member.familyId, categoryId: req.params.id, name: b.name });
+      await recordAudit({ familyId: c.member.familyId, actorMemberId: c.member.id, channel: 'LIFF', action: 'EDIT', targetType: 'CATEGORY', targetId: cat.id, detail: { fields: ['name'] } });
+      return res.json({ id: cat.id, name: cat.name, icon: cat.icon, type: cat.type });
+    } catch (err) {
+      return fail(res, err);
+    }
   });
 
   // 手動新增一筆交易（記帳簿表單）— 只能記到共同或自己的帳戶／卡

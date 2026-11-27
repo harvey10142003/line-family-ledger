@@ -144,7 +144,7 @@ export async function parseLedgerText(
 // 名稱是否合法、類型對照、金額、帳戶比對、權限，全部由程式做（lib/chat-settings.ts）。
 // 送出前必須先遮罩（lib/mask.ts）。回 null＝Gemini 失敗。
 export type SettingsParseRaw = {
-  intent: 'ADD_ACCOUNT' | 'RENAME_ACCOUNT' | 'OTHER_SETTING' | 'NOT_SETTING';
+  intent: 'ADD_ACCOUNT' | 'RENAME_ACCOUNT' | 'DEACTIVATE_ACCOUNT' | 'ACTIVATE_ACCOUNT' | 'ADD_CATEGORY' | 'RENAME_CATEGORY' | 'OTHER_SETTING' | 'NOT_SETTING';
   accountNameText: string; // 新增帳戶：新帳戶的名稱原文
   typeText: string; // 新增帳戶：類型原文（銀行、現金、電子支付…），沒說空字串
   currencyText: string; // 幣別原文，台幣或沒說空字串
@@ -152,6 +152,9 @@ export type SettingsParseRaw = {
   ownerText: string; // 歸屬原文：「我的」「個人」「Apple 的」「共同」，沒說空字串
   targetText: string; // 改名：要改的舊帳戶原文
   newNameText: string; // 改名：新名稱原文
+  // P1：新增分類時的名稱與類型原文（支出／收入）；停用／啟用／改名的對象放 targetText
+  categoryNameText: string;
+  categoryTypeText: string;
 };
 
 export async function parseSettingsText(maskedText: string, hints: { accountNames?: string[]; memberNames?: string[] } = {}): Promise<SettingsParseRaw | null> {
@@ -162,7 +165,7 @@ export async function parseSettingsText(maskedText: string, hints: { accountName
     responseSchema: {
       type: SchemaType.OBJECT,
       properties: {
-        intent: { type: SchemaType.STRING, format: 'enum', enum: ['ADD_ACCOUNT', 'RENAME_ACCOUNT', 'OTHER_SETTING', 'NOT_SETTING'] },
+        intent: { type: SchemaType.STRING, format: 'enum', enum: ['ADD_ACCOUNT', 'RENAME_ACCOUNT', 'DEACTIVATE_ACCOUNT', 'ACTIVATE_ACCOUNT', 'ADD_CATEGORY', 'RENAME_CATEGORY', 'OTHER_SETTING', 'NOT_SETTING'] },
         accountNameText: str('新增帳戶時，新帳戶名稱的原文（不含「帳戶」「新增」等字），沒有空字串'),
         typeText: str('帳戶類型原文（現金、銀行、電子支付、定存、證券…），使用者沒說空字串，不要自己猜'),
         currencyText: str('幣別原文（美金、日圓），台幣或沒說空字串'),
@@ -170,8 +173,10 @@ export async function parseSettingsText(maskedText: string, hints: { accountName
         ownerText: str('歸屬原文：「我的」「個人」「Apple 的」「共同」「家人共用」，沒說空字串'),
         targetText: str('改名時，要被改的舊帳戶原文，沒有空字串'),
         newNameText: str('改名時，新名稱原文，沒有空字串'),
+        categoryNameText: str('新增分類時，新分類名稱的原文（不含「分類」「新增」等字），沒有空字串'),
+        categoryTypeText: str('新增分類時，說的是支出還是收入的原文，沒說空字串，不要自己猜'),
       },
-      required: ['intent', 'accountNameText', 'typeText', 'currencyText', 'openingBalanceText', 'ownerText', 'targetText', 'newNameText'],
+      required: ['intent', 'accountNameText', 'typeText', 'currencyText', 'openingBalanceText', 'ownerText', 'targetText', 'newNameText', 'categoryNameText', 'categoryTypeText'],
     },
   };
   const prompt = [
@@ -180,7 +185,11 @@ export async function parseSettingsText(maskedText: string, hints: { accountName
     '意圖：',
     '- ADD_ACCOUNT：新增、建立、開一個帳戶（例如「幫我新增玉山銀行帳戶」「開一個現金帳戶叫零用金」）。',
     '- RENAME_ACCOUNT：把某個既有帳戶改名（例如「把台新改名叫台新薪轉」）。',
-    '- OTHER_SETTING：其他設定指令（停用／刪除帳戶、改類型、改預算、新增分類、信用卡…），但不是上面兩種。',
+    '- DEACTIVATE_ACCOUNT：停用、關閉、不要再用某個帳戶（刪除帳戶也算，我們只做停用）。對象原文放 targetText。',
+    '- ACTIVATE_ACCOUNT：重新啟用、恢復某個已停用的帳戶。對象原文放 targetText。',
+    '- ADD_CATEGORY：新增一個記帳分類（例如「新增分類 寵物醫療」）。名稱放 categoryNameText，支出或收入放 categoryTypeText。',
+    '- RENAME_CATEGORY：把某個分類改名（例如「把交通分類改名成通勤」）。舊名放 targetText，新名放 newNameText。',
+    '- OTHER_SETTING：其他設定指令（改類型、改預算、信用卡…），但不是上面幾種。',
     '- NOT_SETTING：記帳、轉帳、閒聊、問問題，或根本不是設定指令。',
     '',
     hints.memberNames?.length ? `家庭成員：${hints.memberNames.join('、')}（「我」＝說話的人）。` : '',
@@ -196,7 +205,8 @@ export async function parseSettingsText(maskedText: string, hints: { accountName
     const p = JSON.parse(text) as Partial<SettingsParseRaw>;
     if (!p || typeof p !== 'object') return null;
     const s = (v: unknown) => (typeof v === 'string' ? v : '');
-    const intent = p.intent === 'ADD_ACCOUNT' || p.intent === 'RENAME_ACCOUNT' || p.intent === 'OTHER_SETTING' ? p.intent : 'NOT_SETTING';
+    const INTENTS = ['ADD_ACCOUNT', 'RENAME_ACCOUNT', 'DEACTIVATE_ACCOUNT', 'ACTIVATE_ACCOUNT', 'ADD_CATEGORY', 'RENAME_CATEGORY', 'OTHER_SETTING'] as const;
+    const intent = INTENTS.find((x) => x === p.intent) ?? 'NOT_SETTING';
     return {
       intent,
       accountNameText: s(p.accountNameText),
@@ -206,6 +216,8 @@ export async function parseSettingsText(maskedText: string, hints: { accountName
       ownerText: s(p.ownerText),
       targetText: s(p.targetText),
       newNameText: s(p.newNameText),
+      categoryNameText: s(p.categoryNameText),
+      categoryTypeText: s(p.categoryTypeText),
     };
   } catch (err) {
     // 只記錯誤類型，不記使用者原句

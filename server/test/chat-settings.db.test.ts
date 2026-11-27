@@ -38,7 +38,7 @@ const button = (label: string) => {
   return b!.data;
 };
 
-const blank = { intent: 'NOT_SETTING', accountNameText: '', typeText: '', currencyText: '', openingBalanceText: '', ownerText: '', targetText: '', newNameText: '' };
+const blank = { intent: 'NOT_SETTING', accountNameText: '', typeText: '', currencyText: '', openingBalanceText: '', ownerText: '', targetText: '', newNameText: '', categoryNameText: '', categoryTypeText: '' };
 const G: Record<string, any> = {
   '幫我新增玉山銀行帳戶 期初 5 萬': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '玉山銀行', typeText: '銀行', openingBalanceText: '期初 5 萬' },
   '新增 小豬 帳戶': { ...blank, intent: 'ADD_ACCOUNT', accountNameText: '小豬' },
@@ -60,7 +60,7 @@ const G: Record<string, any> = {
   '把私房改名叫小金庫': { ...blank, intent: 'RENAME_ACCOUNT', targetText: '私房', newNameText: '小金庫' },
   '帳戶改名': { ...blank, intent: 'RENAME_ACCOUNT' },
   '把電子錢包改名': { ...blank, intent: 'RENAME_ACCOUNT', targetText: '電子錢包' },
-  '停用國泰活存帳戶': { ...blank, intent: 'OTHER_SETTING' },
+  '把帳戶改成定存': { ...blank, intent: 'OTHER_SETTING' },
   '午餐 120 現金帳戶': { ...blank, intent: 'NOT_SETTING' },
 };
 const seen: string[] = [];
@@ -140,6 +140,9 @@ after(async () => {
 test('資訊齊全：直接出確認卡，按確認才寫入；結果附復原；稽核只留 id 與欄位名', { skip: SKIP }, async () => {
   const before = await countAccts();
   await say('shark', '幫我新增玉山銀行帳戶 期初 5 萬');
+  assert.match(lastText(), /是誰的帳戶/, '歸屬沒說就先問，不預設');
+  assert.equal(await countAccts(), before);
+  await press('shark', button('共同'));
   assert.match(lastText(), /確認新增帳戶/);
   assert.match(lastText(), /名稱：玉山銀行/);
   assert.match(lastText(), /類型：銀行/);
@@ -165,6 +168,7 @@ test('連點確認只生效一次；舊卡失效', { skip: SKIP }, async () => {
   await say('shark', '新增 小豬 帳戶');
   const ok = (await (async () => {
     await press('shark', button('銀行'));
+    await press('shark', button('共同'));
     return button('確認新增');
   })());
   const before = await countAccts();
@@ -179,7 +183,9 @@ test('缺類型：一次只問一件，給按鈕；選完出確認卡；可復�
   assert.match(lastText(), /要叫什麼名稱/);
   assert.deepEqual(lastButtons().map((b) => b.label), ['取消']);
   await say('shark', '零用金');
-  // 「零用金」由程式判成現金，不再問類型
+  // 「零用金」由程式判成現金，不再問類型；歸屬還是要問
+  assert.match(lastText(), /是誰的帳戶/);
+  await press('shark', button('共同'));
   assert.match(lastText(), /確認新增帳戶/);
   assert.match(lastText(), /類型：現金/);
   await press('shark', button('確認新增'));
@@ -217,19 +223,22 @@ test('別人的個人帳戶名稱被占用：不洩漏名稱', { skip: SKIP }, a
   await say('shark', '取消');
 });
 
-test('外幣：不假裝支援，問要不要建成台幣帳戶', { skip: SKIP }, async () => {
+test('外幣：直接回目前不支援，不建草稿、不寫入', { skip: SKIP }, async () => {
+  const before = await countAccts();
   await say('shark', '新增美金銀行帳戶 Wise');
   assert.match(lastText(), /外幣帳戶目前還不支援/);
-  await press('shark', button('建成台幣帳戶'));
-  assert.match(lastText(), /確認新增帳戶/);
-  await say('shark', '取消');
+  assert.deepEqual(lastButtons(), [], '沒有「建成台幣」這類繼續的按鈕');
+  assert.equal(await countAccts(), before);
   assert.equal(await acct('Wise'), null);
+  await say('shark', '銀行'); // 沒有草稿了：這句不會被當成答覆
+  assert.doesNotMatch(lastText(), /確認新增帳戶/);
 });
 
 test('期初餘額看不清：問，回數字後才繼續', { skip: SKIP }, async () => {
   await say('shark', '新增 假帳戶 銀行 期初很多');
   assert.match(lastText(), /期初餘額我沒看清楚/);
   await say('shark', '12000');
+  await press('shark', button('共同'));
   assert.match(lastText(), /12,000 元/);
   await say('shark', '確認');
   assert.match(lastText(), /已新增帳戶「假帳戶」/);
@@ -246,20 +255,15 @@ test('AI 編出原句沒有的名稱：當沒說，改問名稱', { skip: SKIP }
 test('「我的…個人帳戶」＝本人個人帳戶；可在確認卡改成共同', { skip: SKIP }, async () => {
   await say('shark', '新增我的 Richart 銀行個人帳戶');
   assert.match(lastText(), /我個人/);
-  await press('shark', button('改成共同'));
+  await press('shark', button('改歸屬'));
+  await press('shark', button('共同'));
   assert.match(lastText(), /共同（全家可見）/);
-  await press('shark', button('改成我個人'));
+  await press('shark', button('改歸屬'));
+  await press('shark', button('我個人'));
   await press('shark', button('確認新增'));
   const a = await acct('Richart');
   assert.equal(a.ownerMemberId, SHARK);
   assert.equal(a.visibility, 'FAMILY_TOTAL_ONLY');
-});
-
-test('幫別人新增個人帳戶：P0 不做，什麼都不寫', { skip: SKIP }, async () => {
-  const before = await countAccts();
-  await say('shark', '幫 Apple 新增 悠遊付 個人帳戶');
-  assert.match(lastText(), /只能由本人設定/);
-  assert.equal(await countAccts(), before);
 });
 
 test('信用卡不是帳戶：導去信用卡頁', { skip: SKIP }, async () => {
@@ -312,10 +316,7 @@ test('改名撞到現有名稱：問新名稱，不改', { skip: SKIP }, async (
   await say('shark', '取消');
 });
 
-test('改別人的個人帳戶：拒絕；完全不可見的帳戶不洩漏存在', { skip: SKIP }, async () => {
-  await say('shark', '把 Apple 玉山 改名叫 Apple 薪轉');
-  assert.match(lastText(), /只能由本人設定/);
-  assert.ok(await acct('Apple 玉山'));
+test('完全不可見的帳戶不洩漏存在，也不能改', { skip: SKIP }, async () => {
   await say('shark', '把私房改名叫小金庫');
   assert.doesNotMatch(lastText(), /Apple 私房/, '看不到的帳戶不洩漏名稱');
   assert.match(lastText(), /找不到/);
@@ -326,6 +327,7 @@ test('改別人的個人帳戶：拒絕；完全不可見的帳戶不洩漏存�
 test('別人不能替我按確認：卡片綁草稿與本人', { skip: SKIP }, async () => {
   await say('shark', '新增 星辰 帳戶');
   await press('shark', button('銀行'));
+  await press('shark', button('共同'));
   const data = button('確認新增');
   await press('apple', data);
   assert.match(lastText(), /已經失效/);
@@ -336,6 +338,7 @@ test('別人不能替我按確認：卡片綁草稿與本人', { skip: SKIP }, a
 test('草稿 10 分鐘沒回就作廢', { skip: SKIP }, async () => {
   await say('shark', '新增 逾時 帳戶');
   await press('shark', button('銀行'));
+  await press('shark', button('共同'));
   const data = button('確認新增');
   now = new Date(now.getTime() + 11 * 60 * 1000);
   await press('shark', data);
@@ -343,8 +346,8 @@ test('草稿 10 分鐘沒回就作廢', { skip: SKIP }, async () => {
   assert.equal(await acct('逾時'), null);
 });
 
-test('其他設定（停用…）：說明還不能用對話改，不亂猜、不寫入', { skip: SKIP }, async () => {
-  await say('shark', '停用國泰活存帳戶');
+test('其他設定（改類型…）：說明還不能用對話改，不亂猜、不寫入', { skip: SKIP }, async () => {
+  await say('shark', '把帳戶改成定存');
   assert.match(lastText(), /還不能用對話改/);
   assert.equal((await acct('國泰活存')).isArchived, false);
 });
@@ -371,6 +374,7 @@ test('遮罩：送 AI 的句子不含卡號末四碼以外的敏感號碼', { sk
 
 test('復原新增：期間已有交易就拒絕、帳戶不被停用', { skip: SKIP }, async () => {
   await say('shark', '新增 保險箱 帳戶');
+  await press('shark', button('共同'));
   await press('shark', button('確認新增'));
   const undo = button('復原');
   const a = await acct('保險箱');

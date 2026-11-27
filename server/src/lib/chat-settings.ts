@@ -11,13 +11,16 @@ const ADD_VERB = /新增|新建|建立|開一個|開個|加一個|增加|創一�
 const STOP_VERB = /停用|刪除|刪掉|關閉|移除|封存|不要用/;
 const RENAME_STRONG = /改名|更名|重新命名|改叫|換名字|名稱改/;
 const RENAME_WEAK = /改成|改為|換成/;
+const START_VERB = /啟用|重新啟用|恢復|重新開啟|復用/;
+const CATEGORY_NOUN = /分類|類別/;
 
 /** 句子像不像「改設定」指令。只是便宜的初篩，真正的意圖由 AI 與後續檢查判斷。 */
 export function looksLikeSettingsCommand(sentence: string): boolean {
   const s = sentence ?? '';
   if (s.length > 80) return false; // 太長多半是記帳備註或貼上來的文字
   if (RENAME_STRONG.test(s)) return true;
-  if (SETTING_NOUN.test(s) && (ADD_VERB.test(s) || RENAME_WEAK.test(s) || STOP_VERB.test(s))) return true;
+  if (SETTING_NOUN.test(s) && (ADD_VERB.test(s) || RENAME_WEAK.test(s) || STOP_VERB.test(s) || START_VERB.test(s))) return true;
+  if (CATEGORY_NOUN.test(s) && (ADD_VERB.test(s) || RENAME_WEAK.test(s))) return true;
   return false;
 }
 
@@ -133,4 +136,49 @@ export function checkOpeningBalance(openingText: string): OpeningCheck {
 export function foreignCurrencyOf(currencyText: string): string | null {
   const c = currencyCode(currencyText);
   return c && c !== 'TWD' ? c : null;
+}
+
+// ---------- P1：分類、歸屬 ----------
+export type CategoryRef = { id: string; name: string; type: 'EXPENSE' | 'INCOME' };
+
+/** 用文字找分類或已停用帳戶（只有 id 與 name 的清單）：名稱正規化後相同＝唯一；否則包含關係（至少 2 字）找候選。 */
+export function matchByName<T extends { id: string; name: string }>(text: string, cats: T[]): { status: 'unique'; pick: T } | { status: 'ambiguous'; options: T[] } | { status: 'none' } {
+  const full = baseNormalize(text);
+  const stripped = full.replace(/(的)?(分類|類別|帳戶|戶頭)$/, '');
+  const t = stripped.length >= 2 ? stripped : full; // 「舊戶頭」去掉尾巴只剩 1 字就保留原樣
+  if (!t) return { status: 'none' };
+  const exact = cats.filter((c) => baseNormalize(c.name) === t);
+  if (exact.length === 1) return { status: 'unique', pick: exact[0] };
+  if (t.length < 2) return { status: 'none' };
+  const part = cats.filter((c) => {
+    const n = baseNormalize(c.name);
+    return n.includes(t) || t.includes(n);
+  });
+  if (part.length === 1) return { status: 'unique', pick: part[0] };
+  if (part.length > 1) return { status: 'ambiguous', options: part };
+  return { status: 'none' };
+}
+
+/** 分類類型原文 → 類型；沒說或對不到＝null（要問，不猜） */
+export function guessCategoryType(text: string): 'EXPENSE' | 'INCOME' | null {
+  const s = baseNormalize(text);
+  if (/收入|進帳|薪水|薪資|賺/.test(s)) return 'INCOME';
+  if (/支出|花費|開銷|花/.test(s)) return 'EXPENSE';
+  return null;
+}
+
+export type OwnerChoice = { kind: 'shared' } | { kind: 'self' } | { kind: 'member'; id: string };
+
+/** 歸屬原文／答覆 → 選擇。對不到＝null（要問，不預設）。members 是家庭成員（含說話者）。 */
+export function parseOwnerText(text: string, speakerId: string, members: { id: string; displayName: string }[]): OwnerChoice | null {
+  const s = baseNormalize(text);
+  if (!s) return null;
+  const sorted = [...members].sort((a, b) => b.displayName.length - a.displayName.length);
+  for (const m of sorted) {
+    const dn = baseNormalize(m.displayName);
+    if (dn && s.includes(dn)) return m.id === speakerId ? { kind: 'self' } : { kind: 'member', id: m.id };
+  }
+  if (/共同|全家|家人|大家|公用|共用/.test(s)) return { kind: 'shared' };
+  if (/個人|私人|自己|我的|^我$/.test(s)) return { kind: 'self' };
+  return null;
 }

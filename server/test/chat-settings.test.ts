@@ -101,3 +101,44 @@ test('名稱：英文小寫 s 不會被當空白換掉（Esun、Costco）', () =
   assert.deepEqual(checkAccountName('Esun Bank'), { ok: true, name: 'Esun Bank' });
   assert.deepEqual(checkAccountName('Costco  家用'), { ok: true, name: 'Costco 家用' });
 });
+
+// ---------- P1 ----------
+import { guessCategoryType, matchByName, parseOwnerText } from '../src/lib/chat-settings';
+import { cleanCategoryName, CategoryError } from '../src/services/categories';
+
+test('P1 規則閘門：停用／啟用帳戶、新增／改名分類放行；單純記帳不放行', () => {
+  for (const s of ['停用玉山帳戶', '啟用舊戶頭帳戶', '重新啟用電子錢包戶頭', '新增分類 寵物醫療', '把交通分類改成通勤', '新增一個收入類別']) assert.equal(looksLikeSettingsCommand(s), true, s);
+  for (const s of ['午餐 120 分類餐飲', '今天分類不知道怎麼記', '轉 5000 到國泰']) assert.equal(looksLikeSettingsCommand(s), false, s);
+});
+
+test('P1 matchByName：完全相同唯一、包含關係多個＝候選、尾巴「帳戶」去掉但不剩 1 字', () => {
+  const cats = [{ id: '1', name: '醫療保健' }, { id: '2', name: '醫療用品' }, { id: '3', name: '交通' }, { id: '4', name: '舊戶頭' }];
+  assert.equal(matchByName('交通分類', cats).status, 'unique');
+  assert.equal(matchByName('醫療', cats).status, 'ambiguous');
+  assert.equal(matchByName('舊戶頭', cats).status, 'unique');
+  assert.equal(matchByName('不存在', cats).status, 'none');
+  assert.equal(matchByName('', cats).status, 'none');
+});
+
+test('P1 分類類型與歸屬：沒說就是 null（要問），不猜', () => {
+  assert.equal(guessCategoryType('收入'), 'INCOME');
+  assert.equal(guessCategoryType('支出'), 'EXPENSE');
+  assert.equal(guessCategoryType(''), null);
+  assert.equal(guessCategoryType('寵物'), null);
+  const ms = [{ id: 'a', displayName: 'Shark' }, { id: 'b', displayName: 'Apple' }];
+  assert.deepEqual(parseOwnerText('共同', 'a', ms), { kind: 'shared' });
+  assert.deepEqual(parseOwnerText('我的', 'a', ms), { kind: 'self' });
+  assert.deepEqual(parseOwnerText('Apple 的', 'a', ms), { kind: 'member', id: 'b' });
+  assert.deepEqual(parseOwnerText('Shark', 'a', ms), { kind: 'self' });
+  assert.equal(parseOwnerText('', 'a', ms), null);
+  assert.equal(parseOwnerText('隨便', 'a', ms), null);
+});
+
+test('P1 分類名稱：去控制字元與尾巴「分類」、長度、長串數字、純符號', () => {
+  assert.equal(cleanCategoryName('運\u0007動\u0000'), '運動');
+  assert.equal(cleanCategoryName('  寵物   醫療分類 '), '寵物 醫療');
+  assert.throws(() => cleanCategoryName('分類'), CategoryError);
+  assert.throws(() => cleanCategoryName('！！！'), CategoryError);
+  assert.throws(() => cleanCategoryName('一二三四五六七八九十一二三'), CategoryError);
+  assert.throws(() => cleanCategoryName('12345678901'), CategoryError);
+});
