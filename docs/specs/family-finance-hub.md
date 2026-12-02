@@ -4,6 +4,7 @@
 > **決策狀態：D1～D18 全部已決定（11-05 Shark：「全照建議」），各題採用的選項見第 8 節；D1 需 Shark 在 Google 主控台操作（見 7.3 Shark 待辦）**
 > 對照程式基準：分支 `integ/ledger-1106`＝`55842f5`（今晚 02:07 上線版）
 > 決定前提：記帳維持獨立專案，不併入 CRM（Shark 11-05 已決定）
+> 12-03 對照 code（origin/main `d6ac268`）：本文以下的決定與提案內容不改。程式已先做完 P0 資安、P1 資產負債骨架（Account／CreditCard／CardStatement／Liability／LiabilityRateChange／LiabilityPayment／Transfer 擴充／NetWorthSnapshot／AuditLog）與「對話改設定 P1」（SettingChangeRequest，見 `docs/specs/chat-settings-2026-11-27.md`）。**尚未建**：Document、MailSenderRule、AccountValuation（P2 之後）。表名、欄位以 `prisma/schema.prisma` 為準；與本文不同處見各節的「12-03 對照 code」註記。
 
 ---
 
@@ -69,6 +70,7 @@ enum Visibility { FAMILY_FULL, FAMILY_TOTAL_ONLY, OWNER_ONLY }
 - `OWNER_ONLY`：對方完全看不到，也不算進「家庭淨資產」（只算進本人的淨資產）
 
 FamilyMember 加：`legalName`（帳單上的戶名，例如「施允瀚」，用來比對歸屬，加密存放）。
+> 12-03 對照 code：欄位實名為 `FamilyMember.legalNameEnc`（應用層加密，只回傳遮罩）；`Visibility` 三個值、`ownerMemberId`、`visibility` 與本節一致。
 
 ### 2.2 資產帳戶（擴充現有 Account）
 
@@ -76,6 +78,7 @@ FamilyMember 加：`legalName`（帳單上的戶名，例如「施允瀚」，�
 - 帳戶加 `purpose`：`FAMILY`（家庭帳）／`BUSINESS`（公司或企業網銀，例如中信企業網銀）——BUSINESS 帳戶預設**不算進家庭淨資產與收支**，只留紀錄
 - 新欄位：`institution`（銀行代碼／名稱，例如 808 玉山）、`accountLast4`（**只存末四碼**，絕不存全碼）、`currency`、`ownerMemberId`、`visibility`
 - 證券、基金這種「價值會漲跌」的帳戶，餘額不是加減算出來的，而是**估值**：新表 `AccountValuation(accountId, asOfDate, value, source)`，每月手動填一次或從對帳單讀（見 D7）。
+> 12-03 對照 code：`AccountType` 現為 CASH／BANK／CREDIT_CARD／EPAYMENT／OTHER／TIME_DEPOSIT／SECURITIES／INVESTMENT／CRYPTO；`DIGITAL_BANK` 採「二擇一」的後者（用 BANK＋`institution` 區分，沒有獨立類型）。`purpose`、`institution`、`accountLast4`、`currency` 已有，另多一個規格沒寫的 `aliases`（文字記帳模糊比對）。`AccountValuation` 表尚未建立。
 
 ### 2.3 信用卡（擴充 CreditCard ＋ 新增帳單表）
 
@@ -124,6 +127,7 @@ Transfer（擴充）
   (三個 to 只能填一個，程式檢查)
 ```
 完整的轉帳種類、文字建轉帳、撤銷與對帳見 **3.10**（3.10 的模型取代這裡的簡版）。
+> 12-03 對照 code：`TransferKind` 現為 ACCOUNT／CARD_PAYMENT／CASH_WITHDRAW／CASH_DEPOSIT／TIME_DEPOSIT／LOAN_REPAY／LEND／BORROW／COLLECT／SPOUSE（本節的 `LOAN_PRINCIPAL` 實名為 `LOAN_REPAY`）。`fromAccountId` 已放寬為可為 null（借入、收回時來源是負債，另有 `fromLiabilityId`）。另有 D18 的 `confirmStatus`／`counterpartMemberId`／`counterpartSide`／`confirmDeadline` 等欄位。
 **規則：支出只在「消費發生」時算一次。** 刷卡吃飯 → 記一筆支出（掛在卡上）；月底銀行扣卡費 → 只是 Transfer(CARD_PAYMENT)，報表不算支出。
 
 ### 2.6 文件（丟件中樞的核心表）
@@ -158,6 +162,8 @@ MailSenderRule（寄件人白名單，第 3.8 節）
 
 Transaction 加：`documentId?`、`externalRef?`（帳單上那一行的指紋，見 4.2）、`postedAt?`（入帳日，跟消費日 paidAt 分開）、`originalCurrency? / originalAmount?`、`matchGroupId?`（被合併的同一筆）、`receiptGroupId?`（同一張收據拆成的多筆）。
 
+> 12-03 對照 code：`Document`、`MailSenderRule` 尚未建表（P2）；`CardStatement.documentId` 目前沒有外鍵，等 Document 上線再加。`Receipt`／`ReceiptItem` 已在使用中（11-15 擴充表頭欄位）。
+
 ### 2.7 每月淨資產快照（新表）
 
 ```
@@ -165,6 +171,7 @@ NetWorthSnapshot(familyId, month "YYYY-MM", scope: FAMILY | MEMBER, memberId?,
                  assets, liabilities, netWorth, breakdown JSON, createdAt)
 @@unique([familyId, month, scope, memberId])
 ```
+> 12-03 對照 code：實作的欄位不是 `scope／memberId`，而是 `viewerMemberId`（每位成員各存一份「他看得到的家庭數字」，因為 D2 的 OWNER_ONLY 會讓不同人看到的家庭淨資產不同），唯一鍵為 `(familyId, month, viewerMemberId)`，個人那條線放在 `breakdown.byOwner`；另有 `asOf`、`updatedAt`。
 - 每月 1 號 08:30（台北）由 cron 依「上個月最後一天」的餘額算一次並存下來，之後就算改了舊資料，歷史點也不會跳（要重算可手動按）。
 - 計算全部用程式：資產＝現金＋銀行＋定存＋最近一次證券／投資估值；負債＝卡未出帳＋已出帳未繳＋各貸款剩餘本金＋親友借款。
 
