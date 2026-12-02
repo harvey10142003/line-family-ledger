@@ -7,7 +7,7 @@
 
 // 這支只組 prompt 與 schema、整理回應；真正送出一律走 ai/gemini-gateway.ts（送出前遮罩、寫長度與命中數 log）。
 import type { GenerationConfig } from '@google/generative-ai';
-import { generateWithGemini, SchemaType } from './gemini-gateway';
+import { generateWithGemini, GeminiImageDisabledError, SchemaType } from './gemini-gateway';
 import { logger } from '../logger';
 import type { LedgerParseRaw } from '../lib/ledger-plan';
 import type { RawReceipt } from '../lib/receipt';
@@ -331,6 +331,7 @@ export async function parseReceiptDocument(
     const parsed = JSON.parse(text) as RawReceipt;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
+    if (err instanceof GeminiImageDisabledError) throw err; // 暫停影像辨識：交給呼叫端回覆家人，不能當成辨識失敗吞掉
     logger.error({ error: errKind(err) }, 'parseReceiptDocument failed');
     return null;
   }
@@ -429,6 +430,7 @@ export async function parseBillFile(
 
     return items.length > 0 ? items : null;
   } catch (err) {
+    if (err instanceof GeminiImageDisabledError) throw err;
     logger.error({ error: errKind(err) }, 'parseBillFile failed');
     return null;
   }

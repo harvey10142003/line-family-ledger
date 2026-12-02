@@ -12,6 +12,7 @@ import { GoogleGenerativeAI, SchemaType, type GenerationConfig, type Part } from
 import { config } from '../config';
 import { logger } from '../logger';
 import { countMaskTokens, maskSensitive, type MaskCounts } from '../lib/mask';
+import { isImageRecognitionEnabled } from '../lib/privacy';
 
 export { SchemaType };
 
@@ -61,6 +62,16 @@ export function setGeminiTransportForTest(t: GeminiTransport): () => void {
 
 export class GeminiEgressError extends Error {}
 
+/**
+ * 影像／PDF 總開關關閉（預設）時丟這個：呼叫端要接住並回「目前暫停影像辨識，請手動輸入」，不能默默失敗。
+ * 在閘道這一層擋，等於所有二進位出口（現在與以後新增的）都不可能繞過開關。
+ */
+export class GeminiImageDisabledError extends Error {
+  constructor() {
+    super('image/PDF recognition is paused (GEMINI_IMAGE_RECOGNITION_ENABLED is not true)');
+  }
+}
+
 function addCounts(a: MaskCounts, b: MaskCounts): MaskCounts {
   const out = { ...a };
   for (const k of Object.keys(b) as (keyof MaskCounts)[]) out[k] += b[k];
@@ -68,6 +79,8 @@ function addCounts(a: MaskCounts, b: MaskCounts): MaskCounts {
 }
 
 export async function generateWithGemini(req: GeminiRequest): Promise<GeminiResult> {
+  // 開關：有二進位段落（收據照片、PDF）而開關沒開 → 什麼都不送、不記 log 的送出行，直接丟錯給呼叫端處理
+  if (req.parts.some((p) => typeof p !== 'string') && !isImageRecognitionEnabled()) throw new GeminiImageDisabledError();
   let counts: MaskCounts = { email: 0, address: 0, idNumber: 0, mobile: 0, phone: 0, card: 0, account: 0, name: 0 };
   const nameTokens: Record<string, number> = {};
   let lenIn = 0;

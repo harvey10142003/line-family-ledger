@@ -8,6 +8,9 @@ import { recordTransactionsBatch } from '../../services/transaction';
 import { resolveAccountId } from '../../services/account';
 import { loadAccessScope } from '../../services/access';
 import { logger } from '../../logger';
+import { GeminiImageDisabledError } from '../../ai/gemini-gateway';
+import { IMAGE_RECOGNITION_PAUSED_TEXT, isImageRecognitionEnabled } from '../../lib/privacy';
+import { ensureMemberConsent } from './privacy';
 
 // 暫存待確認的帳單匯入（MVP in-memory，正式部署換 Redis）
 type PendingBill = {
@@ -46,12 +49,20 @@ export async function handleFileMessage(
     return;
   }
 
+  if (!(await ensureMemberConsent(member, event.replyToken))) return;
+
   const fileName = event.message.fileName ?? '';
   if (!/\.pdf$/i.test(fileName)) {
     await lineClient.replyMessage({
       replyToken: event.replyToken,
       messages: [{ type: 'text', text: '目前只支援 PDF 帳單匯入 📄\n把信用卡 / 水電瓦斯月帳單的 PDF 傳進來，我幫你批次記帳。' }],
     });
+    return;
+  }
+
+  // 影像辨識總開關（預設關閉）：PDF 帳單與發票同樣要整份原檔送 AI，關閉時不抓檔、不送，明確告知家人
+  if (!isImageRecognitionEnabled()) {
+    await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
     return;
   }
 
@@ -86,6 +97,10 @@ export async function handleFileMessage(
     }
     items = parsed;
   } catch (err) {
+    if (err instanceof GeminiImageDisabledError) {
+      await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
+      return;
+    }
     logger.error({ err, userId }, 'bill parse failed');
     await lineClient.replyMessage({
       replyToken: event.replyToken,

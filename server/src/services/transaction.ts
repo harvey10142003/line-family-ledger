@@ -228,7 +228,7 @@ export type Settlement = {
 export async function getSettlement(familyId: string, month: string, scope: AccessScope): Promise<Settlement> {
   const { start, end } = monthRange(month);
   const [members, txs] = await Promise.all([
-    prisma.familyMember.findMany({ where: { familyId } }),
+    prisma.familyMember.findMany({ where: { familyId, isPlaceholder: false } }), // 「已離開的成員」占位不分帳
     prisma.transaction.findMany({
       where: { familyId, paidAt: { gte: start, lt: end }, bookTo: 'FAMILY' }, // 公司費用不分帳
       include: { category: true },

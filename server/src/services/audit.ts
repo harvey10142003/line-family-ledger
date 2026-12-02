@@ -27,8 +27,17 @@ export type AuditAction =
   | 'MEMBER_JOIN'
   | 'LEGAL_NAME_SET'
   | 'LEGAL_NAME_CLEAR'
-  | 'FIELD_KEY_ROTATE';
+  | 'FIELD_KEY_ROTATE'
+  // 個資法落地（12-03）：同意紀錄、自助刪除、排程刪除。detail 只放版本、筆數、內部編號。
+  | 'CONSENT'
+  | 'MEMBER_ERASE'
+  | 'FAMILY_ERASE_SCHEDULE'
+  | 'FAMILY_ERASE_CANCEL'
+  | 'FAMILY_ERASE'
+  | 'FAMILY_ERASE_INACTIVE';
 export type AuditTargetType =
+  | 'PRIVACY'
+  | 'FAMILY'
   | 'TRANSACTION'
   | 'TRANSACTION_LIST'
   | 'TRANSFER'
@@ -203,11 +212,22 @@ export function resetViewDedupeForTest(): void {
 
 // ---- 資料庫層的「只加不改」 ----
 
-/** 開機時建 trigger：任何 UPDATE／DELETE／TRUNCATE AuditLog 都會被資料庫拒絕。重複執行沒關係。 */
+/**
+ * 開機時建 trigger：任何 UPDATE／DELETE／TRUNCATE AuditLog 都會被資料庫拒絕。重複執行沒關係。
+ *
+ * 唯一例外（個資法落地 E-2，保存 3 年期滿刪除）：DELETE 在同一個交易內設了 ledger.audit_purge=on，
+ * 而且那一列 createdAt 已超過 3 年，才放行。兩個條件缺一個都擋；一般程式路徑（沒設變數）仍然不能刪也不能改。
+ * 唯一設變數的地方是 services/audit-retention.ts（棘輪 audit-append-only.test.ts 守門）。
+ */
 export async function ensureAuditAppendOnly(db: Pick<PrismaClient, '$executeRawUnsafe'> = prisma): Promise<void> {
   await db.$executeRawUnsafe(`
     CREATE OR REPLACE FUNCTION ledger_audit_log_append_only() RETURNS trigger LANGUAGE plpgsql AS $fn$
     BEGIN
+      IF TG_OP = 'DELETE'
+         AND current_setting('ledger.audit_purge', true) = 'on'
+         AND OLD."createdAt" < ((now() AT TIME ZONE 'UTC') - interval '3 years') THEN
+        RETURN OLD;
+      END IF;
       RAISE EXCEPTION 'AuditLog is append-only (% blocked)', TG_OP USING ERRCODE = 'P0001';
     END
     $fn$`);

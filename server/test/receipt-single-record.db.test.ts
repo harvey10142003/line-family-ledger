@@ -73,6 +73,7 @@ async function record(raw: any, memberId: string, sentAt = SENT) {
 before(async () => {
   if (SKIP) return;
   process.env.DATABASE_URL = DB_URL;
+  process.env.PRIVACY_CONSENT_GATE = 'off'; // 這支測收據一筆化，不測隱私權同意閘門（閘門見 privacy-erase.db.test.ts）
   process.env.LINE_LOGIN_CHANNEL_ID = CHANNEL;
   process.env.LINE_CHANNEL_SECRET ??= 'test-secret';
   process.env.LINE_CHANNEL_ACCESS_TOKEN ??= 'test-token';
@@ -288,19 +289,20 @@ test('邀請連結：/invite 預覽、/join 加入；家庭碼錯、格式錯、
   const other = await call('other', 'GET', `/invite?code=${CODE1}`);
   assert.equal(other.json.status, 'already_in_family');
   assert.equal(other.json.currentFamilyName, '別的家');
-  const j409 = await call('other', 'POST', '/join', { code: CODE1, displayName: 'Other' });
+  const consent = { policyVersion: '1.0', ageConfirmed: true };
+  const j409 = await call('other', 'POST', '/join', { code: CODE1, displayName: 'Other', consent });
   assert.equal(j409.status, 409);
   assert.equal(j409.json.code, 'already_in_family');
   assert.equal(await prisma.familyMember.count({ where: { familyId: FAM, lineUserId: SUB.other } }), 0);
 
-  assert.equal((await call('newbie', 'POST', '/join', { code: 'ZZZZZZ' })).json.code, 'not_found');
-  const ok = await call('newbie', 'POST', '/join', { code: CODE1, displayName: '新家人', pictureUrl: 'https://evil.example/x.png' });
+  assert.equal((await call('newbie', 'POST', '/join', { code: 'ZZZZZZ', consent })).json.code, 'not_found');
+  const ok = await call('newbie', 'POST', '/join', { code: CODE1, displayName: '新家人', pictureUrl: 'https://evil.example/x.png', consent });
   assert.equal(ok.status, 200, ok.text);
   assert.equal(ok.json.family.name, '收據測試家');
   const m = await prisma.familyMember.findFirst({ where: { familyId: FAM, lineUserId: SUB.newbie } });
   assert.equal(m.displayName, '新家人');
   assert.equal(m.avatarUrl, null, '頭像只收 LINE 的網址');
-  const again = await call('newbie', 'POST', '/join', { code: CODE1 });
+  const again = await call('newbie', 'POST', '/join', { code: CODE1, consent });
   assert.equal(again.json.code, 'already_joined');
   const me = await call('newbie', 'GET', '/me');
   assert.equal(me.json.joined, true);

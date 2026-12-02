@@ -54,6 +54,7 @@ async function call(who: 'shark' | 'apple', method: string, path: string, body?:
 before(async () => {
   if (SKIP) return;
   process.env.DATABASE_URL = DB_URL;
+  process.env.PRIVACY_CONSENT_GATE = 'off'; // 這支測轉帳與負債，不測隱私權同意閘門（閘門見 privacy-erase.db.test.ts）
   process.env.LINE_LOGIN_CHANNEL_ID = CHANNEL;
   process.env.LINE_CHANNEL_SECRET ??= 'test-secret';
   process.env.LINE_CHANNEL_ACCESS_TOKEN ??= 'test-token';

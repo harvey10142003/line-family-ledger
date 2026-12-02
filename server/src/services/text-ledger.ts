@@ -69,7 +69,7 @@ export async function loadMatchCandidates(familyId: string, scope: AccessScope):
 }
 
 export async function loadMembers(familyId: string): Promise<MemberRef[]> {
-  return prisma.familyMember.findMany({ where: { familyId }, select: { id: true, displayName: true }, orderBy: { joinedAt: 'asc' } });
+  return prisma.familyMember.findMany({ where: { familyId, isPlaceholder: false }, select: { id: true, displayName: true }, orderBy: { joinedAt: 'asc' } });
 }
 
 /** 「領現金」沒講從哪裡領：這位成員近 180 天最常提款的帳戶。 */

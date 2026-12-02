@@ -92,6 +92,7 @@ const reqs = () => prisma.settingChangeRequest.findMany({ where: { familyId: FAM
 before(async () => {
   if (SKIP) return;
   process.env.DATABASE_URL = DB_URL;
+  process.env.PRIVACY_CONSENT_GATE = 'off'; // 這支測對話改設定，不測隱私權同意閘門（閘門見 privacy-erase.db.test.ts）
   process.env.LINE_CHANNEL_SECRET ??= 'test-secret';
   process.env.LINE_CHANNEL_ACCESS_TOKEN ??= 'test-token';
   process.env.LINE_LIFF_ID ??= '1234567890-test';

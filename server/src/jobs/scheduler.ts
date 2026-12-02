@@ -6,6 +6,7 @@ import { runMonthlySnapshots } from '../services/net-worth';
 import { notifyExpiredTransfers } from './transfer-confirm';
 import { notifyExpiredSettingRequests } from './setting-request-expire';
 import { syncFxRates } from '../services/fx';
+import { runPrivacyRetention, retentionDryRunFromEnv } from './privacy-retention';
 
 const TZ = 'Asia/Taipei';
 
@@ -89,6 +90,16 @@ export function startSchedulers(): void {
     { timezone: TZ },
   );
 
+  // 每天 03:20（台北）個資保存期限：到期的家庭刪除、不活躍家庭通知與刪除、已刪除編號清單與 3 年期滿稽核清除（個資法落地 E）。
+  // 冪等；PRIVACY_RETENTION_DRY_RUN=true 時只乾跑（寫 log、不刪不推）。
+  cron.schedule(
+    '20 3 * * *',
+    () => {
+      runPrivacyRetention({ dryRun: retentionDryRunFromEnv() }).catch((err) => logger.error({ err }, 'privacy retention job failed'));
+    },
+    { timezone: TZ },
+  );
+
   // 每天 16:30（台北）＋開機各抓一次關務署當期報關匯率（每旬一份、下一旬在當旬內先公布；一次只發一個請求）。
   // 抓不到只寫 log（/health 的 fx 欄位看得到），記帳退回 DB 舊資料／env／固定值，不推 LINE；來源拒絕存取就冷卻 12 小時。
   cron.schedule(
@@ -102,5 +113,5 @@ export function startSchedulers(): void {
     syncFxRates().catch((err) => logger.error({ err }, 'fx boot sync failed'));
   }, 15_000).unref();
 
-  logger.info('reminder schedulers started (Asia/Taipei): recurring 08:00, monthly 1st 09:00, weekly Mon 09:00, card due 10:00, nudge 21:00, net worth 1st 08:30, transfer confirm expiry hourly, fx daily 16:30 + boot');
+  logger.info('reminder schedulers started (Asia/Taipei): recurring 08:00, monthly 1st 09:00, weekly Mon 09:00, card due 10:00, nudge 21:00, net worth 1st 08:30, transfer confirm expiry hourly, privacy retention 03:20, fx daily 16:30 + boot');
 }

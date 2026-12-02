@@ -10,6 +10,9 @@ import { normalizeReceipt, type DocType, type RawReceipt } from '../../lib/recei
 import { buildDuplicateReply, buildReceiptReply } from '../receipt-reply';
 import { buildQuickFixReply } from './quick-fix';
 import { logger } from '../../logger';
+import { GeminiImageDisabledError } from '../../ai/gemini-gateway';
+import { IMAGE_RECOGNITION_PAUSED_TEXT, isImageRecognitionEnabled } from '../../lib/privacy';
+import { ensureMemberConsent } from './privacy';
 
 // LINE blob client 回傳 Readable stream，收集成 Buffer
 export async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
@@ -94,6 +97,14 @@ export async function handleImageMessage(
     return;
   }
 
+  if (!(await ensureMemberConsent(member, event.replyToken))) return;
+
+  // 影像辨識總開關（預設關閉，Shark 確認 Gemini 為付費層才開）：關閉時連圖都不去 LINE 抓，更不會送出，並明確告知家人
+  if (!isImageRecognitionEnabled()) {
+    await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
+    return;
+  }
+
   // 拉圖片 → Gemini 辨識完整結構 → 一張記成一筆
   const categories = await prisma.category.findMany({
     where: { familyId: member.familyId },
@@ -107,6 +118,11 @@ export async function handleImageMessage(
     const buffer = await streamToBuffer(stream as unknown as NodeJS.ReadableStream);
     raw = await parseReceiptDocument(buffer, 'image/jpeg', categories);
   } catch (err) {
+    if (err instanceof GeminiImageDisabledError) {
+      // 開關在中途被關掉（閘道擋下）：同樣明確告知，不能當成辨識失敗
+      await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
+      return;
+    }
     logger.error({ err, userId }, 'receipt OCR failed');
     raw = null;
   }

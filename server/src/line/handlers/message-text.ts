@@ -5,6 +5,7 @@ import { handlePendingInput } from './postback';
 import { sendOnboardingMenu } from './follow';
 import { handleLedgerText, handleLedgerPendingText } from './text-ledger';
 import { handleSettingsText } from './chat-settings';
+import { ensureMemberConsent } from './privacy';
 
 // 用戶可能用這些字眼叫出選單
 const MENU_TRIGGERS = new Set([
@@ -33,6 +34,9 @@ export async function handleTextMessage(
     await sendOnboardingMenu(event.replyToken);
     return;
   }
+
+  // 個資法落地 C-5／C-6：還沒同意現行版本隱私權政策的既有成員，只回確認卡（不處理記帳）；通過則記一筆家庭有在使用
+  if (!(await ensureMemberConsent(member, event.replyToken))) return;
 
   // 有家庭：menu 觸發詞顯示選單（之後給家庭成員看「家庭管理 / 報表」之類，先回提示）
   if (MENU_TRIGGERS.has(text.toLowerCase().trim())) {
