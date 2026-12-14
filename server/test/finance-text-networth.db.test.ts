@@ -3,7 +3,7 @@
 //   LEDGER_TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/ledger_test npm --workspace server test
 // 沒設就整支跳過。只接受 127.0.0.1／localhost。
 // LINE 回覆／推播換成記錄器（不打 LINE），Gemini 換成「這句應該回什麼」的對照表（不打 Gemini）。
-import { test, before, after } from 'node:test';
+import { test, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
@@ -32,7 +32,11 @@ let setHooks: any;
 const A: Record<string, string> = {};
 let cardId = '';
 let stmtId = '';
-let now = new Date('2026-11-05T10:00:00+08:00');
+// 測試時鐘錨點：本檔所有日期都以 2026-11 為「本月」寫死，所以整支測試釘在這一刻。
+// 不釘的話，服務層沒有注入時鐘的地方（例如無日期的文字記帳 paidAt、「本月不能存快照」判斷）會讀真實時間，
+// 測試就會隨月份變動（11 月 → 12 月起開始失敗）。
+const CLOCK_ANCHOR = '2026-11-05T10:00:00+08:00';
+let now = new Date(CLOCK_ANCHOR);
 
 type Sent = { kind: 'reply' | 'push'; to?: string; messages: any[] };
 const sent: Sent[] = [];
@@ -89,6 +93,8 @@ const lastTransfer = () => prisma.transfer.findFirst({ where: { familyId: FAM },
 
 before(async () => {
   if (SKIP) return;
+  // 只釘 Date（不動 timers）：Date.now()／new Date() 一律回錨點時間，與真實日期無關
+  mock.timers.enable({ apis: ['Date'], now: new Date(CLOCK_ANCHOR) });
   process.env.DATABASE_URL = DB_URL;
   process.env.PRIVACY_CONSENT_GATE = 'off'; // 這支測文字記帳與淨資產，不測隱私權同意閘門（閘門見 privacy-erase.db.test.ts）
   process.env.LINE_LOGIN_CHANNEL_ID = CHANNEL;
@@ -180,6 +186,7 @@ before(async () => {
 
 after(async () => {
   if (SKIP) return;
+  mock.timers.reset();
   await new Promise<void>((r) => server.close(() => r()));
   await prisma.netWorthSnapshot.deleteMany({ where: { familyId: FAM } });
   await prisma.liabilityPayment.deleteMany({ where: { liability: { familyId: FAM } } });
