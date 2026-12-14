@@ -18,10 +18,20 @@ import TransfersSection, { type TransferKind, type TransferPreset } from '@/comp
 import LiabilitiesSection from '@/components/LiabilitiesSection';
 import NetWorthSection from '@/components/NetWorthSection';
 import { Icon } from '@/components/Icon';
+import PrivacyDataSection from '@/components/PrivacyDataSection';
+import { POLICY_VERSION } from '@/lib/privacy-policy';
 
 type MeResp =
-  | { joined: false }
-  | { joined: true; family: { id: string; name: string; code: string }; member: { id: string; role: string; displayName: string } };
+  | { joined: false; policyVersion?: string }
+  | {
+      joined: true;
+      family: { id: string; name: string; code: string };
+      member: { id: string; role: string; displayName: string };
+      policyVersion?: string;
+      /** false＝還沒確認現行版隱私權政策：只能查看、匯出、刪除（後端也會擋寫入） */
+      consentValid?: boolean;
+      deleteScheduledAt?: string | null;
+    };
 
 type Summary = {
   month: string;
@@ -67,6 +77,8 @@ export default function Home() {
   const [invite, setInvite] = useState<InviteResp | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [joining, setJoining] = useState(false);
+  // 加入家庭前要自己勾選（不預設）：已閱讀並同意隱私權政策、已年滿 18 歲
+  const [consentChecked, setConsentChecked] = useState(false);
   const [profileInfo, setProfileInfo] = useState<{ displayName: string; pictureUrl?: string } | null>(null);
 
   const [tab, setTab] = useState<Tab>('overview');
@@ -136,11 +148,16 @@ export default function Home() {
   };
 
   const joinInvite = async () => {
-    if (!inviteCode) return;
+    if (!inviteCode || !consentChecked) return;
     setJoining(true);
     setInviteError(null);
     try {
-      const r = await apiSendResult<any>('POST', '/api/liff/join', { code: inviteCode, displayName: profileInfo?.displayName, pictureUrl: profileInfo?.pictureUrl });
+      const r = await apiSendResult<any>('POST', '/api/liff/join', {
+        code: inviteCode,
+        displayName: profileInfo?.displayName,
+        pictureUrl: profileInfo?.pictureUrl,
+        consent: { policyVersion: POLICY_VERSION, ageConfirmed: consentChecked },
+      });
       if (r.ok) {
         setMe(r.data as MeResp);
         setInvite(null);
@@ -172,7 +189,13 @@ export default function Home() {
           <section className="space-y-3 rounded-lg bg-white p-5 shadow-sm">
             <h1 className="text-lg font-bold">加入「{invite.family.name}」家庭？</h1>
             <p className="text-sm text-gray-600">家人邀請你一起記帳（目前 {invite.family.memberCount} 人）。加入後可以看到全家共同的帳，個人帳戶仍依各自的設定。</p>
-            <button onClick={joinInvite} disabled={joining} className="w-full rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{joining ? '加入中…' : '確認加入'}</button>
+            <label className="flex items-start gap-2 rounded-lg bg-gray-50 p-3 text-sm text-gray-700">
+              <input type="checkbox" checked={consentChecked} onChange={(e) => setConsentChecked(e.target.checked)} className="mt-1" />
+              <span>
+                我已閱讀並同意<a href="/privacy" target="_blank" rel="noreferrer" className="text-indigo-600 underline">隱私權政策</a>（v{POLICY_VERSION}），並確認已年滿 18 歲
+              </span>
+            </label>
+            <button onClick={joinInvite} disabled={joining || !consentChecked} className="w-full rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{joining ? '加入中…' : '確認加入'}</button>
             {inviteError && <p className="text-sm text-red-600">{inviteError}</p>}
           </section>
         ) : (
@@ -180,6 +203,7 @@ export default function Home() {
             <h1 className="text-xl font-bold">尚未加入任何家庭</h1>
             {inviteError && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-600">{inviteError}</p>}
             <p className="text-gray-600">請回 LINE 對話框，建立或加入一個家庭。</p>
+            <p className="text-xs text-gray-400">建立或加入家庭時，會請您確認已閱讀<a href="/privacy" className="underline">隱私權政策</a>，並確認已年滿 18 歲。</p>
           </>
         )}
       </main>
@@ -219,6 +243,17 @@ export default function Home() {
       )}
 
       <main className="mx-auto max-w-3xl space-y-4 px-4 py-4">
+        {/* 政策改版／政策上線前就加入：還沒確認現行版 → 只能查看、匯出、刪除（後端同樣擋寫入） */}
+        {me.consentValid === false && (
+          <button onClick={() => setTab('more')} className="w-full rounded-lg bg-amber-50 p-3 text-left text-sm text-amber-900">
+            請先確認隱私權政策（v{me.policyVersion ?? POLICY_VERSION}），確認前只能查看、匯出與刪除自己的資料。點此前往確認。
+          </button>
+        )}
+        {me.deleteScheduledAt && (
+          <button onClick={() => setTab('more')} className="w-full rounded-lg bg-red-50 p-3 text-left text-sm text-red-800">
+            這個家庭已排定刪除全部資料，請到「更多」查看日期與匯出資料。
+          </button>
+        )}
         {/* 已在家庭又點了別的家庭的邀請連結 */}
         {invite && invite.status === 'already_in_family' && (
           <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{joinErrorText('already_in_family', invite.currentFamilyName)}（邀請你的是「{invite.family.name}」）</p>
@@ -349,6 +384,7 @@ export default function Home() {
               </button>
               <p className="mt-3 text-xs text-gray-400">更多功能陸續加入：儲蓄目標、趨勢圖、月報…</p>
             </section>
+            <PrivacyDataSection userId={userId} onGone={() => setMe({ joined: false })} />
           </>
         )}
       </main>

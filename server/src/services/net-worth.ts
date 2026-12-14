@@ -39,7 +39,7 @@ async function rawAt(familyId: string, asOf: Date | null) {
       where: { familyId, bookTo: 'BUSINESS', reimburseStatus: { in: ['PENDING', 'CLAIMED'] }, ...(before ? { paidAt: before } : {}) },
       select: { amount: true, accountId: true, creditCardId: true, category: { select: { type: true } } },
     }),
-    prisma.familyMember.findMany({ where: { familyId }, select: { id: true, displayName: true } }),
+    prisma.familyMember.findMany({ where: { familyId, isPlaceholder: false }, select: { id: true, displayName: true } }),
   ]);
 
   const delta = new Map<string, number>();

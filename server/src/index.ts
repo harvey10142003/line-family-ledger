@@ -7,6 +7,7 @@ import { jobsRouter } from './routes/jobs';
 import { startSchedulers } from './jobs/scheduler';
 import { fxHealth } from './services/fx';
 import { ensureAuditAppendOnly } from './services/audit';
+import { ensurePrivacyConsentAppendOnly } from './services/privacy-consent';
 import { fieldKeyFingerprint, fieldKeyStatus } from './lib/field-crypto';
 import { checkFieldKeyAgainstDb, fieldKeyMismatch } from './services/field-key-check';
 
@@ -48,5 +49,10 @@ app.listen(config.port, () => {
   ensureAuditAppendOnly().then(
     () => logger.info('audit log append-only trigger ensured'),
     (err) => logger.error({ error: err instanceof Error ? err.message : String(err) }, 'audit append-only trigger setup failed'),
+  );
+  // 同意紀錄只增不改（個資法落地 C）：UPDATE／TRUNCATE 一律擋，DELETE 只在當事人刪除的交易內放行
+  ensurePrivacyConsentAppendOnly().then(
+    () => logger.info('privacy consent append-only trigger ensured'),
+    (err) => logger.error({ error: err instanceof Error ? err.message : String(err) }, 'privacy consent trigger setup failed'),
   );
 });

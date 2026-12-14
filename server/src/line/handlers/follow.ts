@@ -2,6 +2,8 @@ import type { FollowEvent } from '@line/bot-sdk';
 import { lineClient } from '../client';
 import { findMemberByLineId } from '../../services/family';
 import { config } from '../../config';
+import { onboardingNoticeText } from '../../lib/privacy';
+import { ensureMemberConsent } from './privacy';
 
 // 抽出來給 message-text 等地方共用：用戶傳「開始」「選單」也能叫出
 export async function sendOnboardingMenu(replyToken: string): Promise<void> {
@@ -10,7 +12,8 @@ export async function sendOnboardingMenu(replyToken: string): Promise<void> {
     messages: [
       {
         type: 'text',
-        text: '歡迎使用家庭共同記帳！🏠\n請選擇要建立新家庭，還是加入現有家庭？',
+        // 個資法落地 B：告知事項與政策連結（文字在 lib/privacy.ts，與政策版本同一個來源）
+        text: onboardingNoticeText(),
         quickReply: {
           items: [
             {
@@ -42,8 +45,10 @@ export async function handleFollow(event: FollowEvent): Promise<void> {
   const userId = event.source.userId;
   if (!userId) return;
 
+  // 加好友時只為了回覆訊息才用到 userId；在使用者同意之前不寫入任何家庭或成員資料
   const existing = await findMemberByLineId(userId);
   if (existing) {
+    if (!(await ensureMemberConsent(existing, event.replyToken))) return;
     await lineClient.replyMessage({
       replyToken: event.replyToken,
       messages: [

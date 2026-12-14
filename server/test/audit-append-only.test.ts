@@ -23,9 +23,31 @@ test('稽核表只加不改：沒有 auditLog.update／delete／upsert，也沒�
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
     if (/auditLog\s*\.\s*(update|updateMany|delete|deleteMany|upsert)\s*\(/.test(code)) bad.push(`${relative(SRC, f)}: prisma auditLog mutation`);
-    if (/(UPDATE|DELETE\s+FROM|TRUNCATE)\s+"?AuditLog"?/i.test(code)) bad.push(`${relative(SRC, f)}: raw SQL on AuditLog`);
+    // 唯一例外：services/audit-retention.ts（保存 3 年期滿刪除），下一個測試另外鎖它的寫法
+    if (relative(SRC, f) !== join('services', 'audit-retention.ts') && /(UPDATE|DELETE\s+FROM|TRUNCATE)\s+"?AuditLog"?/i.test(code)) bad.push(`${relative(SRC, f)}: raw SQL on AuditLog`);
   }
   assert.deepEqual(bad, []);
+});
+
+test('稽核表 3 年期滿刪除的唯一例外路徑：只有 audit-retention.ts 設 ledger.audit_purge，且 DELETE 一定帶 createdAt 期限', () => {
+  const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+  const setters: string[] = [];
+  for (const f of walk(SRC)) {
+    const code = strip(readFileSync(f, 'utf8'));
+    // 設變數（set_config）的地方；trigger 定義裡只是「讀」變數（current_setting）
+    if (/set_config\(\s*'ledger\.audit_purge'/.test(code)) setters.push(relative(SRC, f));
+  }
+  assert.deepEqual(setters, [join('services', 'audit-retention.ts')]);
+
+  const retention = strip(readFileSync(join(SRC, 'services', 'audit-retention.ts'), 'utf8'));
+  const deletes = retention.match(/DELETE\s+FROM\s+"AuditLog"[^`]*/gi) ?? [];
+  assert.equal(deletes.length, 1, '只能有一條 DELETE');
+  assert.match(deletes[0], /WHERE\s+"createdAt"\s*<\s*\$\{cutoff\}/, 'DELETE 必須只刪 createdAt 早於期限的列');
+
+  // trigger 本身：除了設了變數，還要確認那一列真的超過 3 年才放行（雙重保險）
+  const audit = strip(readFileSync(join(SRC, 'services', 'audit.ts'), 'utf8'));
+  assert.match(audit, /current_setting\('ledger\.audit_purge', true\) = 'on'/);
+  assert.match(audit, /OLD\."createdAt" < \(\(now\(\) AT TIME ZONE 'UTC'\) - interval '3 years'\)/);
 });
 
 test('改、刪交易都跟稽核同一個交易（LIFF 路由與 LINE 快速修正）', () => {

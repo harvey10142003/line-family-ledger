@@ -167,12 +167,14 @@ test('閘道：二進位段落沒寫 binaryReason 直接拒絕，不會送出', 
       return '{}';
     },
   });
+  process.env.GEMINI_IMAGE_RECOGNITION_ENABLED = 'true'; // 影像總開關預設關；這支要測的是「開著但沒寫原因」
   try {
     await assert.rejects(
       gw.generateWithGemini({ purpose: 'receipt-ocr', generationConfig: {}, parts: ['x', { inlineData: { data: Buffer.from('img'), mimeType: 'image/jpeg' } }] }),
       gw.GeminiEgressError,
     );
   } finally {
+    delete process.env.GEMINI_IMAGE_RECOGNITION_ENABLED;
     restore();
   }
   assert.equal(called, 0);
@@ -187,9 +189,11 @@ test('閘道：收據圖片照送（寫明原因），文字提示仍有遮；lo
     },
   });
   const logs = captureLogs();
+  process.env.GEMINI_IMAGE_RECOGNITION_ENABLED = 'true'; // 影像總開關預設關；這支測「開著時」閘道怎麼送
   try {
     await gem.parseReceiptDocument(Buffer.alloc(1234, 1), 'image/jpeg', [{ name: '餐飲', type: 'EXPENSE' }]);
   } finally {
+    delete process.env.GEMINI_IMAGE_RECOGNITION_ENABLED;
     logs.restore();
     restore();
   }

@@ -144,7 +144,7 @@ export function buildMonthlyFlex(familyName: string, month: string, s: { totalEx
 // 月結報告：預設推「上個月」。回傳實際推播的家庭數。
 export async function sendMonthlySummaries(month?: string): Promise<{ families: number; pushed: number }> {
   const target = month ?? prevMonth(currentTaipeiMonth());
-  const families = await prisma.family.findMany({ include: { members: true } });
+  const families = await prisma.family.findMany({ where: { deleteScheduledAt: null }, include: { members: { where: { isPlaceholder: false } } } });
 
   let pushed = 0;
   for (const fam of families) {
@@ -162,7 +162,7 @@ export async function sendMonthlySummaries(month?: string): Promise<{ families: 
 
 // 信用卡繳費提醒：每天跑，繳費日前 daysBefore 天（預設 3）推播。
 export async function sendCreditCardDueReminders(daysBefore = 3): Promise<{ families: number; pushed: number }> {
-  const families = await prisma.family.findMany({ include: { members: true } });
+  const families = await prisma.family.findMany({ where: { deleteScheduledAt: null }, include: { members: { where: { isPlaceholder: false } } } });
   // 今天台北 00:00
   const t = new Date(Date.now() + 8 * 60 * 60 * 1000);
   const todayStr = `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
@@ -195,7 +195,7 @@ export async function sendCreditCardDueReminders(daysBefore = 3): Promise<{ fami
 // 預算週報：本月，只推有設整體預算的家庭。
 export async function sendWeeklyBudgetDigests(): Promise<{ families: number; pushed: number }> {
   const month = currentTaipeiMonth();
-  const families = await prisma.family.findMany({ include: { members: true } });
+  const families = await prisma.family.findMany({ where: { deleteScheduledAt: null }, include: { members: { where: { isPlaceholder: false } } } });
 
   let pushed = 0;
   for (const fam of families) {
@@ -240,7 +240,7 @@ export async function sendRecordNudges(): Promise<{ families: number; pushed: nu
   const ymd = `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
   const todayStart = new Date(`${ymd}T00:00:00+08:00`);
 
-  const families = await prisma.family.findMany({ include: { members: true } });
+  const families = await prisma.family.findMany({ where: { deleteScheduledAt: null }, include: { members: { where: { isPlaceholder: false } } } });
   let pushed = 0;
   for (const fam of families) {
     const cnt = await prisma.transaction.count({ where: { familyId: fam.id, paidAt: { gte: todayStart } } });

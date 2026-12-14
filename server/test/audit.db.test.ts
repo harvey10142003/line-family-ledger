@@ -65,6 +65,7 @@ const rows = (where: Record<string, unknown> = {}) => prisma.auditLog.findMany({
 before(async () => {
   if (SKIP) return;
   process.env.DATABASE_URL = DB_URL;
+  process.env.PRIVACY_CONSENT_GATE = 'off'; // 這支測稽核，不測隱私權同意閘門（閘門見 privacy-erase.db.test.ts）
   process.env.LINE_LOGIN_CHANNEL_ID = CHANNEL;
   process.env.LINE_CHANNEL_SECRET ??= 'test-secret';
   process.env.LINE_CHANNEL_ACCESS_TOKEN ??= 'test-token';
@@ -195,7 +196,7 @@ test('LINE 快速修正刪交易、加入家庭：channel LINE', { skip: SKIP },
 
   const { joinFamily } = await import('../src/services/family');
   const fam = await prisma.family.findUnique({ where: { id: FAM } });
-  const joined: any = await joinFamily({ familyCode: fam.familyCode, lineUserId: `U_kid_${RUN}`, displayName: '小孩' });
+  const joined: any = await joinFamily({ familyCode: fam.familyCode, lineUserId: `U_kid_${RUN}`, displayName: '小孩', consent: { policyVersion: '1.0', ageConfirmed: true, channel: 'line_postback' } });
   assert.ok(joined.member);
   const j = await rows({ action: 'MEMBER_JOIN' });
   assert.equal(j.length, 1);

@@ -8,10 +8,15 @@ import { handleQuickFix } from './quick-fix';
 import { handleLedgerPostback } from './text-ledger';
 import { handleSettingsPostback } from './chat-settings';
 import { logger } from '../../logger';
+import { CONSENT_DECLINED_TEXT } from '../../lib/privacy';
+import { ConsentError, recordReconsent, validateConsentInput, type ConsentInput } from '../../services/privacy-consent';
+import { touchFamilyActive } from '../../services/family-activity';
+import { ensureMemberConsent, sendConsentPrompt } from './privacy';
 
 // 暫存使用者狀態：等待輸入家庭名稱 / 家庭碼
 // MVP 用 in-memory，正式部署需換 Redis
-type PendingState = { type: 'awaiting_family_name' | 'awaiting_family_code' };
+// consent：使用者已按「我同意，已滿 18 歲」的內容；沒有它就不會進入這兩個狀態（個資法落地 C-2）
+type PendingState = { type: 'awaiting_family_name' | 'awaiting_family_code'; consent: ConsentInput };
 const pending = new Map<string, PendingState>();
 
 export function getPending(userId: string): PendingState | undefined {
@@ -29,26 +34,33 @@ export async function handlePostback(event: PostbackEvent): Promise<void> {
   const params = new URLSearchParams(event.postback.data);
   const action = params.get('action');
 
+  // 隱私權政策同意（先於一切；沒有同意不會建立任何家庭或成員資料）
+  if (action === 'consent' || action === 'consent_decline') {
+    await handleConsentPostback(userId, event.replyToken, action, params);
+    return;
+  }
+
+  // 既有成員還沒同意現行版本 → 只回確認卡（建立／加入家庭走自己的同意流程，不在此攔）
+  if (action && action !== 'create_family' && action !== 'join_family') {
+    const gm = await findMemberByLineId(userId);
+    if (gm && !(await ensureMemberConsent(gm, event.replyToken))) return;
+  }
+
   // 文字記帳的候選選擇（lp_*）與轉帳確認卡（tr_*：撤銷、改帳戶、改金額、對方確認／拒絕）
   if (action && (await handleLedgerPostback(userId, event.replyToken, action, params))) return;
 
   if (action && (await handleSettingsPostback(userId, event.replyToken, action, params))) return;
 
   switch (action) {
+    // 建立／加入家庭：先出同意確認卡（按鈕不預設），按了「我同意」才會問家庭名稱／家庭碼
     case 'create_family':
-      pending.set(userId, { type: 'awaiting_family_name' });
-      await lineClient.replyMessage({
-        replyToken: event.replyToken,
-        messages: [{ type: 'text', text: '請輸入家庭名稱（例如：施家、我們的家）' }],
-      });
+      pending.delete(userId);
+      await sendConsentPrompt(event.replyToken, 'create_family');
       return;
 
     case 'join_family':
-      pending.set(userId, { type: 'awaiting_family_code' });
-      await lineClient.replyMessage({
-        replyToken: event.replyToken,
-        messages: [{ type: 'text', text: '請輸入 6 碼家庭碼' }],
-      });
+      pending.delete(userId);
+      await sendConsentPrompt(event.replyToken, 'join_family');
       return;
 
     case 'confirm_bill':
@@ -83,6 +95,41 @@ export async function handlePostback(event: PostbackEvent): Promise<void> {
   }
 }
 
+async function handleConsentPostback(userId: string, replyToken: string, action: string, params: URLSearchParams): Promise<void> {
+  if (action === 'consent_decline') {
+    pending.delete(userId);
+    await lineClient.replyMessage({ replyToken, messages: [{ type: 'text', text: CONSENT_DECLINED_TEXT }] });
+    return;
+  }
+  const next = params.get('next');
+  if (next !== 'create_family' && next !== 'join_family' && next !== 'reconsent') return;
+  // 後端驗證版本等於現行版，不同就拒絕並請重新確認（落地清單 C-3）
+  let consent: ConsentInput;
+  try {
+    consent = validateConsentInput({ policyVersion: params.get('v'), ageConfirmed: true, channel: 'line_postback' });
+  } catch (err) {
+    if (!(err instanceof ConsentError)) throw err;
+    await sendConsentPrompt(replyToken, next, { versionMismatch: true });
+    return;
+  }
+
+  if (next === 'reconsent') {
+    const member = await findMemberByLineId(userId);
+    if (!member) return;
+    await recordReconsent(member, consent);
+    await touchFamilyActive(member.familyId);
+    await lineClient.replyMessage({ replyToken, messages: [{ type: 'text', text: `已記錄您同意隱私權政策（v${consent.policyVersion}），可以繼續使用了。` }] });
+    return;
+  }
+  if (next === 'create_family') {
+    pending.set(userId, { type: 'awaiting_family_name', consent });
+    await lineClient.replyMessage({ replyToken, messages: [{ type: 'text', text: '請輸入家庭名稱（例如：施家、我們的家）' }] });
+    return;
+  }
+  pending.set(userId, { type: 'awaiting_family_code', consent });
+  await lineClient.replyMessage({ replyToken, messages: [{ type: 'text', text: '請輸入 6 碼家庭碼' }] });
+}
+
 // 由 message-text 呼叫：處理「等待家庭名稱 / 家庭碼」狀態
 export async function handlePendingInput(params: {
   userId: string;
@@ -103,12 +150,21 @@ export async function handlePendingInput(params: {
     }
 
     const profile = await lineClient.getProfile(params.userId);
-    const { family } = await createFamily({
-      ownerLineId: params.userId,
-      ownerDisplayName: profile.displayName,
-      ownerAvatarUrl: profile.pictureUrl,
-      familyName,
-    });
+    let family: Awaited<ReturnType<typeof createFamily>>['family'];
+    try {
+      ({ family } = await createFamily({
+        ownerLineId: params.userId,
+        ownerDisplayName: profile.displayName,
+        ownerAvatarUrl: profile.pictureUrl,
+        familyName,
+        consent: state.consent,
+      }));
+    } catch (err) {
+      if (!(err instanceof ConsentError)) throw err;
+      pending.delete(params.userId); // 政策版本在等待期間改了：重新確認
+      await sendConsentPrompt(params.replyToken, 'create_family', { versionMismatch: true });
+      return true;
+    }
     pending.delete(params.userId);
 
     const inviteUrl = buildInviteUrl(family.familyCode);
@@ -127,12 +183,21 @@ export async function handlePendingInput(params: {
   if (state.type === 'awaiting_family_code') {
     const code = params.text.trim().toUpperCase();
     const profile = await lineClient.getProfile(params.userId);
-    const result = await joinFamily({
-      familyCode: code,
-      lineUserId: params.userId,
-      displayName: profile.displayName,
-      avatarUrl: profile.pictureUrl,
-    });
+    let result: Awaited<ReturnType<typeof joinFamily>>;
+    try {
+      result = await joinFamily({
+        familyCode: code,
+        lineUserId: params.userId,
+        displayName: profile.displayName,
+        avatarUrl: profile.pictureUrl,
+        consent: state.consent,
+      });
+    } catch (err) {
+      if (!(err instanceof ConsentError)) throw err;
+      pending.delete(params.userId);
+      await sendConsentPrompt(params.replyToken, 'join_family', { versionMismatch: true });
+      return true;
+    }
 
     if ('error' in result) {
       const msg =

@@ -18,6 +18,11 @@ model Family {
   ownerLineId String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  // ---- 個資法落地（12-03，只加不改；舊家庭 lastActiveAt＝加欄位當下，等於重新起算 24 個月）----
+  lastActiveAt              DateTime  @default(now()) // 任一成員傳訊或開啟記帳簿（節流更新）
+  inactiveNoticeAt          DateTime? // 不活躍通知時間；之後 30 日內有人使用就清掉，否則刪除
+  deleteScheduledAt         DateTime? // 建立者提出刪除整個家庭後的到期時間（提出時間＋14 日）；撤回就清掉
+  deleteRequestedByMemberId String? // 提出刪除的人（只留內部編號）
 
   members           FamilyMember[]
   categories        Category[]
@@ -34,6 +39,8 @@ model Family {
   netWorthSnapshots NetWorthSnapshot[]
 
   @@index([ownerLineId])
+  @@index([lastActiveAt])
+  @@index([deleteScheduledAt])
 }
 
 // ===== 家庭成員（綁定 LINE userId）=====
@@ -47,6 +54,9 @@ model FamilyMember {
   joinedAt     DateTime @default(now())
   // 帳單上的戶名（例如「施允瀚」），歸屬比對用。只存應用層加密後的密文（P0-3 加密工具），不存明文；null＝未登記
   legalNameEnc String?
+  // 個資法落地（12-03，只加不改）：成員離開時，共同帳務裡他記錄的交易改指向這個「已離開的成員」占位（去識別化）。
+  // 占位不是真人：lineUserId 是保留值（left:<familyId>），不參與分帳、推播、成員清單、家庭人數。
+  isPlaceholder Boolean @default(false)
 
   family           Family        @relation(fields: [familyId], references: [id], onDelete: Cascade)
   transactions     Transaction[]
@@ -666,6 +676,39 @@ model AuditLog {
   @@index([familyId, createdAt])
   @@index([subjectMemberId, createdAt])
   @@index([actorMemberId, createdAt])
+}
+
+// ===== 隱私權政策同意紀錄（個資法落地 12-03，工程落地清單 C）=====
+// 只增不改：程式只會 create（棘輪 privacy-consent.test.ts 守門），資料庫 trigger 擋 UPDATE／TRUNCATE，
+// DELETE 只在「當事人刪除個人資料／刪除整個家庭」的交易內（set_config ledger.consent_erase）才放行。
+// 不掛外鍵：建立家庭時 familyId／memberId 要在同一個交易內回填，成員刪除後紀錄也要能一起清掉。
+model PrivacyConsent {
+  id            String   @id @default(cuid())
+  lineUserId    String
+  familyId      String?
+  memberId      String?
+  policyVersion String
+  consentedAt   DateTime @default(now()) // 伺服器時間
+  channel       String // line_postback | liff
+  action        String // create_family | join_family | reconsent
+  ageConfirmed  Boolean
+
+  @@index([lineUserId, consentedAt])
+  @@index([familyId])
+  @@index([memberId])
+}
+
+// ===== 已刪除的內部編號清單（備份還原後要重跑刪除用；保存到備份期滿 30 日）=====
+// 只放內部編號與時間，不放姓名、內容。排程每天清掉 purgeAfter 已過的列。
+model ErasureRecord {
+  id         String   @id @default(cuid())
+  kind       String // MEMBER | FAMILY
+  targetId   String // 被刪除的成員或家庭的內部編號
+  familyId   String
+  erasedAt   DateTime @default(now())
+  purgeAfter DateTime
+
+  @@index([purgeAfter])
 }
 
 // ===== 對話改設定 P1：待對方確認的設定變更（D18）=====

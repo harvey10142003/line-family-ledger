@@ -42,6 +42,10 @@ import { createCategory, renameCategory, CategoryError } from '../services/categ
 import { getInvitePreview, joinFamilyByInvite, normalizeFamilyCode } from '../services/family';
 import { getLegalNameStatus, LegalNameInputError, setLegalName } from '../services/legal-name';
 import { FieldKeyError } from '../lib/field-crypto';
+import { PRIVACY_POLICY_VERSION, consentGateOn } from '../lib/privacy';
+import { ConsentError, getConsentStatus, recordReconsent } from '../services/privacy-consent';
+import { touchFamilyActive } from '../services/family-activity';
+import { EraseError, cancelFamilyDeletion, eraseMember, getFamilyDeletionState, previewMemberErasure, requestFamilyDeletion, transferOwnership } from '../services/privacy-erase';
 
 // 台北當月 "YYYY-MM"（server 為 UTC，需 +8h 再取年月）
 function currentTaipeiMonth(): string {
@@ -75,10 +79,15 @@ function ctx(res: Response): LiffCtx {
   return c;
 }
 
-const requireMember: RequestHandler = async (_req, res, next) => {
+const requireMember: RequestHandler = async (req, res, next) => {
   try {
     const member = await resolveMember(authedLineUserId(res));
     if (!member) return res.status(404).json({ error: 'not in any family' });
+    // 個資法落地 C-5／C-6：還沒同意現行版本隱私權政策的成員，只放行「查看（GET）、匯出、刪除與確認（/privacy/*）」，其餘寫入一律擋
+    if (consentGateOn() && req.method !== 'GET' && !req.path.startsWith('/privacy/') && !(await getConsentStatus(member.lineUserId)).valid) {
+      return res.status(403).json({ error: 'privacy consent required', code: 'consent_required' });
+    }
+    await touchFamilyActive(member.familyId); // 開啟記帳簿＝這個家庭有人在使用（節流）
     const scope = await loadAccessScope(member.familyId, member.id);
     res.locals.liffCtx = { member, scope } satisfies LiffCtx;
     return next();
@@ -157,11 +166,16 @@ export function buildLiffRouter(auth: RequestHandler): Router {
   // 給 LIFF 前端：以 LINE userId 查目前歸屬的家庭與成員資訊
   r.get('/me', async (_req, res) => {
     const member = await resolveMember(authedLineUserId(res));
-    if (!member) return res.json({ joined: false });
+    if (!member) return res.json({ joined: false, policyVersion: PRIVACY_POLICY_VERSION });
+    const cs = await getConsentStatus(member.lineUserId);
     return res.json({
       joined: true,
       family: { id: member.family.id, name: member.family.name, code: member.family.familyCode },
       member: { id: member.id, role: member.role, displayName: member.displayName },
+      // 前端據此顯示「請先確認隱私權政策」（閘門關掉時一律視為已同意）
+      policyVersion: PRIVACY_POLICY_VERSION,
+      consentValid: consentGateOn() ? cs.valid : true,
+      deleteScheduledAt: member.family.deleteScheduledAt?.toISOString() ?? null,
     });
   });
 
@@ -182,15 +196,35 @@ export function buildLiffRouter(auth: RequestHandler): Router {
   });
 
   r.post('/join', async (req, res) => {
-    const b = (req.body ?? {}) as { code?: unknown; displayName?: unknown; pictureUrl?: unknown };
+    const b = (req.body ?? {}) as { code?: unknown; displayName?: unknown; pictureUrl?: unknown; consent?: { policyVersion?: unknown; ageConfirmed?: unknown } };
     const displayName = typeof b.displayName === 'string' && b.displayName.trim() ? b.displayName.trim().slice(0, 50) : 'LINE 使用者';
     const avatarUrl = typeof b.pictureUrl === 'string' && /^https:\/\/[a-z0-9.-]*line-scdn\.net\//i.test(b.pictureUrl) ? b.pictureUrl.slice(0, 500) : undefined;
-    const r2 = await joinFamilyByInvite({ rawCode: b.code, lineUserId: authedLineUserId(res), displayName, avatarUrl });
+    // 個資法落地 C：沒勾同意、沒確認年滿 18、政策版本不是現行版 → 400，不建立任何成員資料
+    let r2: Awaited<ReturnType<typeof joinFamilyByInvite>>;
+    try {
+      r2 = await joinFamilyByInvite({
+        rawCode: b.code,
+        lineUserId: authedLineUserId(res),
+        displayName,
+        avatarUrl,
+        consent: { policyVersion: b.consent?.policyVersion, ageConfirmed: b.consent?.ageConfirmed, channel: 'liff' },
+      });
+    } catch (err) {
+      if (err instanceof ConsentError) return res.status(400).json({ error: err.message, code: err.code, policyVersion: PRIVACY_POLICY_VERSION });
+      throw err;
+    }
     if (!r2.ok) {
       const status = r2.error === 'invalid_code' ? 400 : r2.error === 'not_found' ? 404 : 409;
       return res.status(status).json({ error: r2.error, code: r2.error, ...(r2.familyName ? { familyName: r2.familyName } : {}) });
     }
-    return res.json({ joined: true, family: { id: r2.family.id, name: r2.family.name, code: r2.family.familyCode }, member: { id: r2.member.id, role: r2.member.role, displayName: r2.member.displayName } });
+    return res.json({
+      joined: true,
+      family: { id: r2.family.id, name: r2.family.name, code: r2.family.familyCode },
+      member: { id: r2.member.id, role: r2.member.role, displayName: r2.member.displayName },
+      policyVersion: PRIVACY_POLICY_VERSION,
+      consentValid: true,
+      deleteScheduledAt: null,
+    });
   });
 
   r.use(requireMember);
@@ -983,6 +1017,92 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       }
       if (err instanceof LegalNameInputError) return res.status(400).json({ error: err.message, code: 'invalid_legal_name' });
       throw err;
+    }
+  });
+
+  // ===== 隱私權與自助刪除（個資法落地 C、D；這幾支沒同意現行版本前也放行：查看、確認、刪除）=====
+  const eraseFail = (res: Response, err: unknown) => {
+    if (err instanceof EraseError) {
+      const status = err.code === 'not_found' ? 404 : err.code === 'not_owner' ? 403 : err.code === 'owner_must_transfer' || err.code === 'not_scheduled' ? 409 : 400;
+      return res.status(status).json({ error: err.message, code: err.code });
+    }
+    return fail(res, err);
+  };
+
+  r.get('/privacy/status', async (_req, res) => {
+    const { member } = ctx(res);
+    res.setHeader('Cache-Control', 'no-store');
+    const [consent, deletion] = await Promise.all([getConsentStatus(member.lineUserId), getFamilyDeletionState(member.familyId, member.id)]);
+    return res.json({ policyVersion: PRIVACY_POLICY_VERSION, consent, isOwner: member.role === 'OWNER', deletion });
+  });
+
+  // 既有成員重新確認：body { policyVersion, ageConfirmed }
+  r.post('/privacy/consent', async (req, res) => {
+    const { member } = ctx(res);
+    const b = (req.body ?? {}) as { policyVersion?: unknown; ageConfirmed?: unknown };
+    try {
+      await recordReconsent(member, { policyVersion: b.policyVersion, ageConfirmed: b.ageConfirmed, channel: 'liff' });
+    } catch (err) {
+      if (err instanceof ConsentError) return res.status(400).json({ error: err.message, code: err.code, policyVersion: PRIVACY_POLICY_VERSION });
+      throw err;
+    }
+    return res.json({ ok: true, policyVersion: PRIVACY_POLICY_VERSION });
+  });
+
+  // 刪除前預覽：將刪除的項目數量、將去識別化保留的共同交易筆數
+  r.get('/privacy/erase-preview', async (_req, res) => {
+    const { member } = ctx(res);
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      return res.json(await previewMemberErasure(member.id));
+    } catch (err) {
+      return eraseFail(res, err);
+    }
+  });
+
+  // 離開家庭／刪除我的資料：body { confirm: true }（二次確認）
+  r.post('/privacy/erase-me', async (req, res) => {
+    const { member } = ctx(res);
+    if ((req.body ?? {}).confirm !== true) return res.status(400).json({ error: 'confirm required', code: 'confirm_required' });
+    try {
+      return res.json({ ok: true, ...(await eraseMember(member.id, { channel: 'LIFF' })) });
+    } catch (err) {
+      return eraseFail(res, err);
+    }
+  });
+
+  // 刪除整個家庭（限建立者）：排定 14 日後刪除並通知全部成員
+  r.post('/privacy/family-delete', async (req, res) => {
+    const { member } = ctx(res);
+    if ((req.body ?? {}).confirm !== true) return res.status(400).json({ error: 'confirm required', code: 'confirm_required' });
+    try {
+      const r2 = await requestFamilyDeletion({ familyId: member.familyId, requesterMemberId: member.id });
+      return res.json({ ok: true, dueAt: r2.dueAt.toISOString(), alreadyScheduled: r2.alreadyScheduled });
+    } catch (err) {
+      return eraseFail(res, err);
+    }
+  });
+
+  r.post('/privacy/family-delete/cancel', async (_req, res) => {
+    const { member } = ctx(res);
+    try {
+      await cancelFamilyDeletion({ familyId: member.familyId, requesterMemberId: member.id });
+      return res.json({ ok: true });
+    } catch (err) {
+      return eraseFail(res, err);
+    }
+  });
+
+  // 建立者離開前先指定新建立者：body { memberId }
+  r.post('/privacy/transfer-owner', async (req, res) => {
+    const { member } = ctx(res);
+    const to = (req.body ?? {}).memberId;
+    if (typeof to !== 'string') return res.status(400).json({ error: 'memberId required' });
+    try {
+      await transferOwnership({ familyId: member.familyId, fromMemberId: member.id, toMemberId: to });
+      return res.json({ ok: true });
+    } catch (err) {
+      return eraseFail(res, err);
     }
   });
 

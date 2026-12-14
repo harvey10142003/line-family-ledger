@@ -492,7 +492,7 @@ async function namesFor(familyId: string) {
     prisma.account.findMany({ where: { familyId }, select: { id: true, name: true } }),
     prisma.creditCard.findMany({ where: { familyId }, select: { id: true, name: true } }),
     prisma.liability.findMany({ where: { familyId }, select: { id: true, name: true } }),
-    prisma.familyMember.findMany({ where: { familyId }, select: { id: true, displayName: true, lineUserId: true } }),
+    prisma.familyMember.findMany({ where: { familyId, isPlaceholder: false }, select: { id: true, displayName: true, lineUserId: true } }),
   ]);
   return {
     acc: new Map(accs.map((a) => [a.id, a.name])),
