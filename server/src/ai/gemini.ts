@@ -435,3 +435,93 @@ export async function parseBillFile(
     return null;
   }
 }
+
+// ===== 家庭醫療（12-20）=====
+// 兩次呼叫：先 classifyDocumentKind（只回種類，不抽任何欄位），確定是醫療單據、成員也同意之後才 parseMedicalDocument。
+// 一律走閘道（binaryReason medical_document）；影像辨識開關（付費層）沒開時閘道會丟 GeminiImageDisabledError，呼叫端要接。
+export type DocumentKind = 'RECEIPT' | 'MEDICAL' | 'UNSURE' | 'OTHER';
+
+export async function classifyDocumentKind(fileBuffer: Buffer, mimeType: string): Promise<DocumentKind> {
+  const generationConfig: GenerationConfig = {
+    temperature: 0,
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: SchemaType.OBJECT,
+      properties: {
+        kind: { type: SchemaType.STRING, format: 'enum', enum: ['RECEIPT', 'MEDICAL', 'UNSURE', 'OTHER'], description: 'RECEIPT 消費收據或發票（商店、餐飲、超市）／MEDICAL 醫療單據（醫院診所藥局的收據、診斷證明、處方、藥袋、檢驗報告、疫苗、轉診、保險理賠文件）／UNSURE 看不出來／OTHER 都不是' },
+      },
+      required: ['kind'],
+    },
+  };
+  const prompt = '只判斷這份文件的種類，不要抄寫任何文字內容。醫院、診所、藥局、檢驗所開的單據算 MEDICAL；一般商店、餐廳、超市的收據發票算 RECEIPT。';
+  try {
+    const { text } = await generateWithGemini({
+      purpose: 'medical-classify',
+      generationConfig,
+      parts: [prompt, { inlineData: { data: fileBuffer, mimeType } }],
+      binaryReason: 'medical_document',
+    });
+    const k = (JSON.parse(text) as { kind?: unknown }).kind;
+    return k === 'RECEIPT' || k === 'MEDICAL' || k === 'OTHER' ? k : 'UNSURE';
+  } catch (err) {
+    if (err instanceof GeminiImageDisabledError) throw err;
+    logger.error({ error: errKind(err) }, 'classifyDocumentKind failed');
+    return 'UNSURE';
+  }
+}
+
+/** 一份醫療文件（可多頁）→ 欄位原文。金額與日期由 lib/medical.ts normalizeMedical 在原文找得到才採用。 */
+export async function parseMedicalDocument(files: { data: Buffer; mimeType: string }[]): Promise<import('../lib/medical').RawMedical | null> {
+  const S = (description: string) => ({ type: SchemaType.STRING, description });
+  const generationConfig: GenerationConfig = {
+    temperature: 0,
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: SchemaType.OBJECT,
+      properties: {
+        isMedical: { type: SchemaType.BOOLEAN, description: '是否為醫療單據' },
+        docType: {
+          type: SchemaType.STRING,
+          format: 'enum',
+          enum: ['OUTPATIENT_RECEIPT', 'INPATIENT_RECEIPT', 'DIAGNOSIS_CERT', 'PRESCRIPTION', 'LAB_REPORT', 'VACCINE', 'REFERRAL', 'INSURANCE_CLAIM', 'OTHER'],
+          description: '門診收據／住院收據／診斷證明書／處方箋或藥袋／檢驗或檢查報告／疫苗紀錄／轉診單／保險理賠文件／其他',
+        },
+        patientNameText: S('病患姓名原文（照單據上的字，可能被遮成 王○明），沒有空字串'),
+        visitDateText: S('就診日期原文照抄（例 115/12/20、2026-12-20、115年12月20日），沒有空字串'),
+        facilityName: S('醫療院所名稱，沒有空字串'),
+        department: S('科別，沒有空字串'),
+        doctorName: S('醫師姓名，沒有空字串'),
+        diagnosisText: S('診斷或病名原文，沒有空字串'),
+        medications: { type: SchemaType.ARRAY, description: '藥品名稱清單，沒有空陣列', items: { type: SchemaType.STRING } },
+        totalAmountText: S('醫療費用總額原文（含逗號照抄，例 1,250），沒有空字串'),
+        selfPayAmountText: S('病人實際自付、應收或實收金額原文（部分負擔加自費加掛號費合計），沒有空字串'),
+        coverage: { type: SchemaType.STRING, format: 'enum', enum: ['NHI', 'SELF_PAY', 'MIXED', 'UNKNOWN'], description: 'NHI 健保／SELF_PAY 全自費／MIXED 健保加自費項目／UNKNOWN 看不出來' },
+        nextVisitDateText: S('下次回診日期原文照抄，沒有空字串'),
+        rawText: S('單據上看得到的全部文字，逐行照抄（程式用它核對金額與日期）'),
+        confidence: { type: SchemaType.NUMBER, description: '信心 0～1' },
+      },
+      required: ['isMedical', 'docType', 'patientNameText', 'visitDateText', 'facilityName', 'department', 'doctorName', 'diagnosisText', 'medications', 'totalAmountText', 'selfPayAmountText', 'coverage', 'nextVisitDateText', 'rawText', 'confidence'],
+    },
+  };
+  const prompt = [
+    '你是家庭醫療單據整理助理。請辨識這份醫療單據（多頁屬於同一份），只抄寫單據上看得到的內容，不要推測或補充。',
+    '- 金額與日期一律照單據原文抄（totalAmountText、selfPayAmountText、visitDateText、nextVisitDateText），看不清楚就空字串，不要自己換算或編造。',
+    '- 民國年不用換算，照抄即可（例 115/12/20）。',
+    '- rawText 要完整抄出單據上的字，後面程式會用它核對你給的金額與日期。',
+    '- 不是醫療單據時 isMedical 設 false。',
+  ].join('\n');
+  try {
+    const { text } = await generateWithGemini({
+      purpose: 'medical-extract',
+      generationConfig,
+      parts: [prompt, ...files.map((f) => ({ inlineData: { data: f.data, mimeType: f.mimeType } }))],
+      binaryReason: 'medical_document',
+    });
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as import('../lib/medical').RawMedical) : null;
+  } catch (err) {
+    if (err instanceof GeminiImageDisabledError) throw err;
+    logger.error({ error: errKind(err) }, 'parseMedicalDocument failed');
+    return null;
+  }
+}

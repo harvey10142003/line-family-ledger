@@ -37,6 +37,7 @@ model Family {
   liabilities       Liability[]
   cardStatements    CardStatement[]
   netWorthSnapshots NetWorthSnapshot[]
+  medicalDocuments  MedicalDocument[]
 
   @@index([ownerLineId])
   @@index([lastActiveAt])
@@ -740,4 +741,111 @@ model SettingChangeRequest {
   @@index([familyId, status])
   @@index([targetMemberId, status])
   @@index([status, expiresAt])
+}
+
+// ===== 家庭醫療管理（12-20，第一期；只加不改）=====
+// 醫療資料是個資法第 6 條特種個資：每位成員要單獨同意（MedicalConsent）、可見範圍預設只有就診人與上傳者
+// （lib/access.ts 的 medicalLevel）、原檔加密後存在資料庫（MedicalFile.data，不放公開網址）、診斷與藥品用欄位加密。
+// 成員欄位（uploaderMemberId、patientMemberId）刻意不掛外鍵：成員離開時由 privacy-erase 明確處理（刪或改指），
+// 不讓外鍵 Restrict 擋住自助刪除。MedicalDocument 掛 Family（Cascade）：刪整個家庭時一起清。
+// 回退：舊映像的 db push 會想刪這四張表而起不來 → 回退一律 SKIP_DB_PUSH（docs/deploy/rollback.md）。
+enum MedicalDocType {
+  OUTPATIENT_RECEIPT // 門診收據
+  INPATIENT_RECEIPT // 住院收據
+  DIAGNOSIS_CERT // 診斷證明書
+  PRESCRIPTION // 處方箋或藥袋
+  LAB_REPORT // 檢驗或檢查報告
+  VACCINE // 疫苗紀錄
+  REFERRAL // 轉診單
+  INSURANCE_CLAIM // 保險理賠文件
+  OTHER
+}
+
+enum MedicalStatus {
+  PENDING_MANUAL // 待手動整理：沒送 AI（未標付費層、辨識失敗）或剛上傳還沒整理
+  NEEDS_REVIEW // 已整理，有欄位待確認（金額或日期在原文找不到、就診人比不到）
+  READY // 欄位都確認過
+}
+
+enum MedicalVisibility {
+  PRIVATE // 只有就診人本人與上傳者
+  FAMILY // 全家可見
+}
+
+enum MedicalCoverage {
+  NHI // 健保
+  SELF_PAY // 自費
+  MIXED // 健保＋自費
+  UNKNOWN
+}
+
+// 每位成員的醫療功能同意（獨立於隱私權政策）。撤回＝withdrawnAt 有值；再同意＝同一列清掉 withdrawnAt 並更新版本。
+model MedicalConsent {
+  id            String    @id @default(cuid())
+  familyId      String
+  memberId      String    @unique
+  noticeVersion String
+  consentedAt   DateTime  @default(now())
+  withdrawnAt   DateTime?
+
+  @@index([familyId])
+}
+
+model MedicalFamilySetting {
+  familyId         String   @id
+  reminderEnabled  Boolean  @default(true) // 回診提醒（前一天 09:00 推給就診人）
+  retentionYears   Int? // 自動刪除幾年前的醫療文件；null＝不自動刪（自己刪或離開家庭才刪）
+  updatedAt        DateTime @updatedAt
+}
+
+model MedicalDocument {
+  id               String            @id @default(cuid())
+  familyId         String
+  uploaderMemberId String
+  patientMemberId  String? // null＝就診人還沒確認（只有上傳者看得到）
+  requestedPatientMemberId String? // 上傳者指定的就診人還沒同意醫療功能：已推播詢問本人，同意後才寫進 patientMemberId
+  visibility       MedicalVisibility @default(PRIVATE)
+  docType          MedicalDocType    @default(OTHER)
+  status           MedicalStatus     @default(PENDING_MANUAL)
+  source           String // LINE | LIFF
+  visitDate        DateTime? // 台北當天中午
+  facility         String?
+  department       String?
+  doctor           String?
+  diagnosisEnc     String? // 欄位加密（purpose medical.diagnosis，綁本列 id）
+  medicationsEnc   String? // 欄位加密（purpose medical.medications）；內容是 JSON 字串陣列
+  totalAmount      Decimal?          @db.Decimal(12, 2)
+  selfPayAmount    Decimal?          @db.Decimal(12, 2)
+  coverage         MedicalCoverage   @default(UNKNOWN)
+  nextVisitDate    DateTime? // 台北當天中午
+  nextVisitRemindedAt DateTime?
+  unverified       String[] // 待確認的欄位名稱：visitDate／totalAmount／selfPayAmount／nextVisitDate／patient
+  linkedTransactionId String? // 自動記帳產生的那筆交易（醫療紀錄為準，同一份文件最多一筆）
+  expenseClaimed   Boolean           @default(false) // 已搶到記帳權（條件更新，防兩個請求同時入帳）；入帳失敗會還原
+  aiSent           Boolean           @default(false) // 有沒有送過 Gemini（稽核與保存期說明用）
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  family Family        @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  files  MedicalFile[]
+
+  @@index([familyId, visitDate])
+  @@index([familyId, patientMemberId])
+  @@index([uploaderMemberId])
+  @@index([nextVisitDate])
+}
+
+model MedicalFile {
+  id         String   @id @default(cuid())
+  documentId String
+  sortOrder  Int      @default(0)
+  mimeType   String
+  byteSize   Int // 加密前大小
+  sha256     String // 加密前內容雜湊，同家庭同人重複上傳偵測用
+  data       Bytes // 加密後內容（AES-256-GCM，purpose medical.file，綁本列 id）
+  createdAt  DateTime @default(now())
+
+  document MedicalDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
 }

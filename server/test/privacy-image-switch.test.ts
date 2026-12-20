@@ -115,5 +115,6 @@ test('結構：圖片與 PDF 處理器都在抓檔、辨識之前先檢查開關
   }
   // parse 函式不能把 GeminiImageDisabledError 吞成 null
   const gemCode = readFileSync(join(__dirname, '..', 'src', 'ai', 'gemini.ts'), 'utf8');
-  assert.equal((gemCode.match(/instanceof GeminiImageDisabledError\) throw err/g) ?? []).length, 2);
+  // 收據、帳單 PDF（舊）＋醫療判斷種類、醫療欄位辨識（12-20 新增）＝4 個都要讓呼叫端知道「暫停影像辨識」
+  assert.equal((gemCode.match(/instanceof GeminiImageDisabledError\) throw err/g) ?? []).length, 4);
 });

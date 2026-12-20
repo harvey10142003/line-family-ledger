@@ -45,6 +45,7 @@ import { FieldKeyError } from '../lib/field-crypto';
 import { PRIVACY_POLICY_VERSION, consentGateOn } from '../lib/privacy';
 import { ConsentError, getConsentStatus, recordReconsent } from '../services/privacy-consent';
 import { touchFamilyActive } from '../services/family-activity';
+import { registerMedicalRoutes } from './medical-routes';
 import { EraseError, cancelFamilyDeletion, eraseMember, getFamilyDeletionState, previewMemberErasure, requestFamilyDeletion, transferOwnership } from '../services/privacy-erase';
 
 // 台北當月 "YYYY-MM"（server 為 UTC，需 +8h 再取年月）
@@ -1105,6 +1106,9 @@ export function buildLiffRouter(auth: RequestHandler): Router {
       return eraseFail(res, err);
     }
   });
+
+  // ===== 家庭醫療（12-20）：同意、上傳、整理、可見範圍、年度彙總、理賠清單、匯出 =====
+  registerMedicalRoutes(r, ctx, fail);
 
   return r;
 }

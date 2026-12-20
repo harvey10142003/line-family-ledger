@@ -34,7 +34,13 @@ export type AuditAction =
   | 'FAMILY_ERASE_SCHEDULE'
   | 'FAMILY_ERASE_CANCEL'
   | 'FAMILY_ERASE'
-  | 'FAMILY_ERASE_INACTIVE';
+  | 'FAMILY_ERASE_INACTIVE'
+  // 家庭醫療（12-20）：讀取、原檔讀取、匯出、單筆全家可見切換、同意與撤回、保存期限清除。detail 只放 id、欄位名稱、筆數、列舉值。
+  | 'VIEW_MEDICAL'
+  | 'EXPORT_MEDICAL'
+  | 'MEDICAL_CONSENT'
+  | 'MEDICAL_CONSENT_WITHDRAW'
+  | 'MEDICAL_ERASE';
 export type AuditTargetType =
   | 'PRIVACY'
   | 'FAMILY'
@@ -51,7 +57,10 @@ export type AuditTargetType =
   | 'RECURRING'
   | 'SAVINGS_GOAL'
   | 'MEMBER'
-  | 'EXPORT';
+  | 'EXPORT'
+  | 'MEDICAL_DOCUMENT'
+  | 'MEDICAL_FILE'
+  | 'MEDICAL_LIST';
 
 type DetailValue = string | number | boolean | null | string[];
 export type AuditDetail = Record<string, DetailValue>;

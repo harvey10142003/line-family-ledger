@@ -16,7 +16,7 @@ import { isImageRecognitionEnabled } from '../lib/privacy';
 
 export { SchemaType };
 
-export type GeminiPurpose = 'text-ledger' | 'receipt-ocr' | 'bill-pdf' | 'document-text' | 'passbook-ocr' | 'chat-settings';
+export type GeminiPurpose = 'text-ledger' | 'receipt-ocr' | 'bill-pdf' | 'document-text' | 'passbook-ocr' | 'chat-settings' | 'medical-classify' | 'medical-extract';
 
 export type GeminiPart = string | { inlineData: { data: Buffer; mimeType: string } };
 
@@ -27,7 +27,7 @@ export interface GeminiRequest {
   /** 要換成 [戶名A] 代號的真實姓名（帳單戶名）；對照表從回傳的 nameTokens 拿 */
   maskNames?: readonly string[];
   /** 有二進位段落（圖片、PDF）時必填：為什麼不能先遮罩（寫進 log） */
-  binaryReason?: 'image-ocr-needs-pixels' | 'pdf-not-yet-text-extracted';
+  binaryReason?: 'image-ocr-needs-pixels' | 'pdf-not-yet-text-extracted' | 'medical_document';
 }
 
 export interface GeminiResult {
@@ -69,6 +69,7 @@ export class GeminiEgressError extends Error {}
 export class GeminiImageDisabledError extends Error {
   constructor() {
     super('image/PDF recognition is paused (GEMINI_IMAGE_RECOGNITION_ENABLED is not true)');
+    this.name = 'GeminiImageDisabledError';
   }
 }
 

@@ -111,3 +111,34 @@ export async function apiBlobUrl(path: string): Promise<string | null> {
   if (!res.ok) return null;
   return URL.createObjectURL(await res.blob());
 }
+
+// 上傳檔案（醫療單據）：body 直接放檔案位元組，Content-Type 為圖片或 PDF；4xx 不丟錯，回傳狀態與內容。
+export async function apiUploadResult<T = any>(path: string, file: Blob): Promise<{ ok: boolean; status: number; data: T }> {
+  const res = await fetch(`${API_BASE}${path}`, { method: 'POST', headers: authHeaders({ 'content-type': file.type || 'application/octet-stream' }), body: file });
+  if (res.status === 401) {
+    reloginOnce();
+    throw new LiffSessionExpiredError();
+  }
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+export async function apiDeleteResult<T = any>(path: string): Promise<{ ok: boolean; status: number; data: T }> {
+  const res = await fetch(`${API_BASE}${path}`, { method: 'DELETE', headers: authHeaders() });
+  if (res.status === 401) {
+    reloginOnce();
+    throw new LiffSessionExpiredError();
+  }
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data };
+}

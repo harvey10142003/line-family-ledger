@@ -16,6 +16,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { logger } from '../logger';
 import { writeAudit } from './audit';
+import { eraseMemberMedical } from './medical';
 import {
   ERASURE_LIST_DAYS,
   FAMILY_DELETE_WAIT_DAYS,
@@ -229,6 +230,10 @@ export async function eraseMember(memberId: string, opts: { channel?: 'LIFF' | '
     // 6. 淨資產快照：每人各存一份、明細列可能含他的個人帳戶名稱 → 整個家庭的快照一起清（要看歷史可手動重算）
     await tx.netWorthSnapshot.deleteMany({ where: { familyId } });
 
+    // 6.5 醫療資料（12-20）：我是就診人的、我上傳的整份刪（檔案連帶）；就診人是別人的改由對方保管；醫療同意一併刪
+    await eraseMemberMedical(tx, familyId, memberId);
+    await tx.medicalConsent.deleteMany({ where: { memberId } });
+
     // 7. 同意紀錄（只在這個交易內放行 DELETE）、身分資料
     await allowConsentDelete(tx);
     await tx.privacyConsent.deleteMany({ where: { OR: [{ memberId }, { lineUserId: m.lineUserId }] } });
@@ -388,6 +393,9 @@ export async function eraseFamily(
     await tx.category.deleteMany({ where: { familyId } });
     await tx.inviteLink.deleteMany({ where: { familyId } });
     await tx.settingChangeRequest.deleteMany({ where: { familyId } });
+    await tx.medicalDocument.deleteMany({ where: { familyId } }); // 檔案連帶
+    await tx.medicalConsent.deleteMany({ where: { familyId } });
+    await tx.medicalFamilySetting.deleteMany({ where: { familyId } });
     await allowConsentDelete(tx);
     await tx.privacyConsent.deleteMany({ where: { familyId } });
     await tx.familyMember.deleteMany({ where: { familyId } });

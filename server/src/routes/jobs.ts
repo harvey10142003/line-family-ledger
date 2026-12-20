@@ -6,6 +6,7 @@ import { notifyExpiredTransfers } from '../jobs/transfer-confirm';
 import { notifyExpiredSettingRequests } from '../jobs/setting-request-expire';
 import { logger } from '../logger';
 import { syncFxRates } from '../services/fx';
+import { sendMedicalFollowUpReminders } from '../jobs/medical-reminder';
 import { runPrivacyRetention } from '../jobs/privacy-retention';
 
 export const jobsRouter = Router();
@@ -50,6 +51,9 @@ jobsRouter.post('/:task', async (req, res) => {
       // 手動觸發預設乾跑（只回報會做什麼）；要真的執行必須明寫 ?apply=1
       const apply = req.query.apply === '1';
       return res.json({ task, ...(await runPrivacyRetention({ dryRun: !apply })) });
+    }
+    if (task === 'medical-reminder') {
+      return res.json({ task, ...(await sendMedicalFollowUpReminders()) });
     }
     if (task === 'nudge') {
       return res.json({ task, ...(await sendRecordNudges()) });

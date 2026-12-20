@@ -7,6 +7,9 @@ import { ymdTaipei } from './time-tw';
 
 const FORMULA_START =/^'*[=+\-@\t\r]/;
 
+/** 回應 CSV 檔時的 Content-Type（匯出路由一律從這裡拿，棘輪才認得有走 lib/csv）。 */
+export const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
+
 export function csvCell(v: unknown): string {
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
   if (typeof v === 'bigint') return String(v);

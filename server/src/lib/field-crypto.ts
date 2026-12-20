@@ -18,7 +18,7 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
 export const FIELD_CIPHER_PREFIX = 'lfe:';
 
 /** 已登記的用途；新增用途要加在這裡（子金鑰 info 用它，事後不能改名）。 */
-export type FieldPurpose = 'member.legalName' | 'document.password' | 'document.address';
+export type FieldPurpose = 'member.legalName' | 'document.password' | 'document.address' | 'medical.diagnosis' | 'medical.medications' | 'medical.file';
 
 export class FieldKeyError extends Error {
   readonly code = 'field_key_unavailable';
@@ -134,6 +134,37 @@ export function decryptField(cipher: string, ctx: FieldContext, env: Env = proce
     return Buffer.concat([d.update(Buffer.from(ctS, 'base64url')), d.final()]).toString('utf8');
   } catch {
     // 金鑰不對、被竄改、搬到別列（AAD 不符）都會到這裡；訊息不帶任何內容
+    throw new FieldCipherError('decrypt failed (wrong key, tampered, or moved to another record)');
+  }
+}
+
+// ---- 二進位（醫療文件原檔）----
+// 格式：4 bytes 魔數「LFB1」＋ 4 bytes 金鑰版本（大端）＋ 12 bytes iv ＋ 16 bytes tag ＋ 密文。用途與 AAD 規則同上（綁列 id）。
+const BYTES_MAGIC = Buffer.from('LFB1');
+
+export function encryptBytes(plain: Buffer, ctx: FieldContext, env: Env = process.env): Buffer {
+  const r = ring(env);
+  const key = subkey(r.keys.get(r.current)!, ctx.purpose);
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(aadOf(ctx.purpose, ctx.recordId));
+  const ct = Buffer.concat([c.update(plain), c.final()]);
+  const ver = Buffer.alloc(4);
+  ver.writeUInt32BE(r.current);
+  return Buffer.concat([BYTES_MAGIC, ver, iv, c.getAuthTag(), ct]);
+}
+
+export function decryptBytes(blob: Buffer, ctx: FieldContext, env: Env = process.env): Buffer {
+  if (blob.length < 36 || !blob.subarray(0, 4).equals(BYTES_MAGIC)) throw new FieldCipherError('not a byte cipher');
+  const ver = blob.readUInt32BE(4);
+  const master = ring(env).keys.get(ver);
+  if (!master) throw new FieldKeyError(`no key for version ${ver}`);
+  try {
+    const d = createDecipheriv('aes-256-gcm', subkey(master, ctx.purpose), blob.subarray(8, 20));
+    d.setAAD(aadOf(ctx.purpose, ctx.recordId));
+    d.setAuthTag(blob.subarray(20, 36));
+    return Buffer.concat([d.update(blob.subarray(36)), d.final()]);
+  } catch {
     throw new FieldCipherError('decrypt failed (wrong key, tampered, or moved to another record)');
   }
 }

@@ -42,6 +42,16 @@ export async function checkFieldKeyAgainstDb(
       failedVersions.push(v);
     }
   }
+  // 醫療診斷欄位也試解一筆（有的話）
+  const med = await prisma.medicalDocument.findFirst({ where: { diagnosisEnc: { not: null }, ...(opts.familyId ? { familyId: opts.familyId } : {}) }, select: { id: true, diagnosisEnc: true } });
+  if (med) {
+    try {
+      decryptField(med.diagnosisEnc!, { purpose: 'medical.diagnosis', recordId: med.id }, env);
+    } catch {
+      failed++;
+      failedVersions.push('medical');
+    }
+  }
   mismatch = failed > 0;
   if (mismatch) {
     logger.error({ failedVersions, checkedVersions: [...sample.keys()] }, 'field key self-check failed: existing ciphertext cannot be decrypted with the configured key');

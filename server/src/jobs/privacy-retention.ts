@@ -15,6 +15,7 @@ import { logger } from '../logger';
 import { INACTIVE_FAMILY_MONTHS, INACTIVE_NOTICE_DAYS, addDays, addMonths, inactiveNoticeText } from '../lib/privacy';
 import { eraseFamily, liffUrl, pushNotifier, safeNotify, type Notifier } from '../services/privacy-erase';
 import { purgeExpiredAudit } from '../services/audit-retention';
+import { purgeExpiredMedical } from '../services/medical';
 
 export interface RetentionReport {
   dryRun: boolean;
@@ -26,6 +27,8 @@ export interface RetentionReport {
   erasureRecordsPurged: number;
   auditExpired: number;
   auditDeleted: number;
+  medicalExpired: number;
+  medicalDeleted: number;
   errors: number;
 }
 
@@ -43,6 +46,8 @@ export async function runPrivacyRetention(opts: { now?: Date; dryRun?: boolean; 
     erasureRecordsPurged: 0,
     auditExpired: 0,
     auditDeleted: 0,
+    medicalExpired: 0,
+    medicalDeleted: 0,
     errors: 0,
   };
 
@@ -127,6 +132,16 @@ export async function runPrivacyRetention(opts: { now?: Date; dryRun?: boolean; 
   } catch (err) {
     report.errors++;
     logger.error({ error: err instanceof Error ? err.name : typeof err }, 'audit retention purge failed');
+  }
+
+  // 6. 醫療文件保存年限（家庭設定了 retentionYears 的才處理；沒設＝不自動刪）
+  try {
+    const m = await purgeExpiredMedical({ now, dryRun });
+    report.medicalExpired = m.expired;
+    report.medicalDeleted = m.deleted;
+  } catch (err) {
+    report.errors++;
+    logger.error({ error: err instanceof Error ? err.name : typeof err }, 'medical retention purge failed');
   }
 
   logger.info({ retention: report }, 'privacy retention run');

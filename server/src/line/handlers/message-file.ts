@@ -11,6 +11,7 @@ import { logger } from '../../logger';
 import { GeminiImageDisabledError } from '../../ai/gemini-gateway';
 import { IMAGE_RECOGNITION_PAUSED_TEXT, isImageRecognitionEnabled } from '../../lib/privacy';
 import { ensureMemberConsent } from './privacy';
+import { tryHandleMedicalMedia } from './medical';
 
 // 暫存待確認的帳單匯入（MVP in-memory，正式部署換 Redis）
 type PendingBill = {
@@ -59,6 +60,9 @@ export async function handleFileMessage(
     });
     return;
   }
+
+  // 醫療單據（12-20）：指定醫療、或 Gemini 判斷為醫療單據（診斷證明、處方 PDF…）走醫療流程；帳單與發票照舊
+  if (await tryHandleMedicalMedia({ member, replyToken: event.replyToken, messageId: event.message.id, timestamp: event.timestamp })) return;
 
   // 影像辨識總開關（預設關閉）：PDF 帳單與發票同樣要整份原檔送 AI，關閉時不抓檔、不送，明確告知家人
   if (!isImageRecognitionEnabled()) {

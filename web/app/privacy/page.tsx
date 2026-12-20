@@ -2,6 +2,7 @@
 import type { Metadata } from 'next';
 import PolicyView from '@/components/PolicyView';
 import { latestPolicy } from '@/lib/privacy-policy';
+import MedicalNotice from '@/components/MedicalNotice';
 
 export const dynamic = 'force-static';
 
@@ -11,5 +12,14 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPage() {
-  return <PolicyView doc={latestPolicy()} isLatest />;
+  return (
+    <>
+      <PolicyView doc={latestPolicy()} isLatest />
+      <div className="mx-auto max-w-2xl px-4 pb-10">
+        <div className="border-t border-gray-200 pt-6">
+          <MedicalNotice />
+        </div>
+      </div>
+    </>
+  );
 }

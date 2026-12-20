@@ -13,6 +13,7 @@ import { logger } from '../../logger';
 import { GeminiImageDisabledError } from '../../ai/gemini-gateway';
 import { IMAGE_RECOGNITION_PAUSED_TEXT, isImageRecognitionEnabled } from '../../lib/privacy';
 import { ensureMemberConsent } from './privacy';
+import { tryHandleMedicalMedia } from './medical';
 
 // LINE blob client 回傳 Readable stream，收集成 Buffer
 export async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
@@ -99,12 +100,20 @@ export async function handleImageMessage(
 
   if (!(await ensureMemberConsent(member, event.replyToken))) return;
 
+  // 醫療單據（12-20）：指定醫療、或 Gemini 判斷為醫療單據時走醫療流程；消費收據照舊
+  if (await tryHandleMedicalMedia({ member, replyToken: event.replyToken, messageId: event.message.id, timestamp: event.timestamp })) return;
+
   // 影像辨識總開關（預設關閉，Shark 確認 Gemini 為付費層才開）：關閉時連圖都不去 LINE 抓，更不會送出，並明確告知家人
   if (!isImageRecognitionEnabled()) {
     await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
     return;
   }
 
+  await receiptFromMessage(member, event.replyToken, event.message.id, event.timestamp, userId);
+}
+
+/** 一般收據：取圖 → Gemini 辨識 → 一張記一筆。（醫療流程判斷為「一般收據」時也從這裡進來） */
+export async function receiptFromMessage(member: Member, replyToken: string, messageId: string, timestamp: number | undefined, userId: string): Promise<void> {
   // 拉圖片 → Gemini 辨識完整結構 → 一張記成一筆
   const categories = await prisma.category.findMany({
     where: { familyId: member.familyId },
@@ -114,13 +123,13 @@ export async function handleImageMessage(
 
   let raw: RawReceipt | null;
   try {
-    const stream = await lineBlobClient.getMessageContent(event.message.id);
+    const stream = await lineBlobClient.getMessageContent(messageId);
     const buffer = await streamToBuffer(stream as unknown as NodeJS.ReadableStream);
     raw = await parseReceiptDocument(buffer, 'image/jpeg', categories);
   } catch (err) {
     if (err instanceof GeminiImageDisabledError) {
       // 開關在中途被關掉（閘道擋下）：同樣明確告知，不能當成辨識失敗
-      await lineClient.replyMessage({ replyToken: event.replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
+      await lineClient.replyMessage({ replyToken: replyToken, messages: [{ type: 'text', text: IMAGE_RECOGNITION_PAUSED_TEXT }] });
       return;
     }
     logger.error({ err, userId }, 'receipt OCR failed');
@@ -128,7 +137,7 @@ export async function handleImageMessage(
   }
   if (raw === null) {
     await lineClient.replyMessage({
-      replyToken: event.replyToken,
+      replyToken: replyToken,
       messages: [{ type: 'text', text: '收據辨識失敗了 😢 請再拍清楚一點，或直接打字記帳（例如：午餐 120）。' }],
     });
     return;
@@ -138,17 +147,22 @@ export async function handleImageMessage(
     await recordReceiptFromRaw({
       member,
       raw,
-      sentAt: new Date(event.timestamp || Date.now()), // 日期合理性以訊息送出時間為「今天」
-      replyToken: event.replyToken,
+      sentAt: new Date(timestamp || Date.now()), // 日期合理性以訊息送出時間為「今天」
+      replyToken: replyToken,
       source: 'PHOTO',
-      imageUrl: `line:${event.message.id}`,
-      sourceMessageId: event.message.id,
+      imageUrl: `line:${messageId}`,
+      sourceMessageId: messageId,
     });
   } catch (err) {
     logger.error({ error: err instanceof Error ? err.name : typeof err, userId }, 'receipt record failed');
     await lineClient.replyMessage({
-      replyToken: event.replyToken,
+      replyToken: replyToken,
       messages: [{ type: 'text', text: '收據記帳失敗了 😢 請稍後再試，或直接打字記帳（例如：午餐 120）。' }],
     });
   }
+}
+
+/** 給醫療流程「這張是一般收據」的按鈕用。 */
+export async function recordReceiptFromRawFromMessage(member: Member, replyToken: string, messageId: string): Promise<void> {
+  await receiptFromMessage(member, replyToken, messageId, Date.now(), member.lineUserId);
 }

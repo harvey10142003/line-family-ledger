@@ -19,6 +19,7 @@ import LiabilitiesSection from '@/components/LiabilitiesSection';
 import NetWorthSection from '@/components/NetWorthSection';
 import { Icon } from '@/components/Icon';
 import PrivacyDataSection from '@/components/PrivacyDataSection';
+import MedicalSection, { MedicalHomeCard } from '@/components/MedicalSection';
 import { POLICY_VERSION } from '@/lib/privacy-policy';
 
 type MeResp =
@@ -49,7 +50,7 @@ type Settlement = {
 
 type InviteResp = { family: { name: string; memberCount: number }; status: 'can_join' | 'already_joined' | 'already_in_family'; currentFamilyName?: string };
 
-type Tab = 'overview' | 'hub' | 'tx' | 'accounts' | 'more';
+type Tab = 'overview' | 'hub' | 'tx' | 'accounts' | 'medical' | 'more';
 
 const PIE_COLORS = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#f97316', '#14b8a6', '#a855f7', '#64748b'];
 // 分頁圖示一律用 components/Icon（介面不放 emoji）
@@ -58,6 +59,7 @@ const TABS: { key: Tab; label: string; icon: React.ReactNode }[] = [
   { key: 'hub', label: '全貌', icon: <Icon name="hub" /> },
   { key: 'tx', label: '明細', icon: <Icon name="list" /> },
   { key: 'accounts', label: '帳戶', icon: <Icon name="card" /> },
+  { key: 'medical', label: '醫療', icon: <Icon name="medical" /> },
   { key: 'more', label: '更多', icon: <Icon name="more" /> },
 ];
 
@@ -218,7 +220,10 @@ export default function Home() {
       {/* Header */}
       <header className="border-b border-gray-100 bg-white">
         <div className="mx-auto flex max-w-3xl items-center justify-between px-4 py-3">
-          <h1 className="text-lg font-bold">{me.family.name}</h1>
+          <div>
+            <p className="text-[11px] leading-none text-gray-400">家庭管理系統</p>
+            <h1 className="text-lg font-bold">{me.family.name}</h1>
+          </div>
           <span className="text-xs text-gray-400">家庭碼 {me.family.code}</span>
         </div>
         {/* 桌面頂部分頁 */}
@@ -261,6 +266,8 @@ export default function Home() {
         {/* ===== 總覽 ===== */}
         {tab === 'overview' && (
           <>
+            {userId && <MedicalHomeCard userId={userId} onOpen={() => setTab('medical')} />}
+            <h2 className="px-1 pt-1 text-xs font-semibold text-gray-500">財務</h2>
             <section className="grid grid-cols-2 gap-3">
               <div className="rounded-lg bg-white p-4 shadow-sm">
                 <p className="text-xs text-gray-500">本月支出</p>
@@ -371,6 +378,9 @@ export default function Home() {
             <LiabilitiesSection userId={userId} memberId={me.member.id} rev={rev} onPay={payLiability} onChanged={bump} />
           </>
         )}
+
+        {/* ===== 醫療 ===== */}
+        {tab === 'medical' && userId && <MedicalSection userId={userId} />}
 
         {/* ===== 更多 ===== */}
         {tab === 'more' && userId && (

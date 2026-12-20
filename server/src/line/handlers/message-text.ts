@@ -6,6 +6,7 @@ import { sendOnboardingMenu } from './follow';
 import { handleLedgerText, handleLedgerPendingText } from './text-ledger';
 import { handleSettingsText } from './chat-settings';
 import { ensureMemberConsent } from './privacy';
+import { handleMedicalText } from './medical';
 
 // 用戶可能用這些字眼叫出選單
 const MENU_TRIGGERS = new Set([
@@ -45,12 +46,15 @@ export async function handleTextMessage(
       messages: [
         {
           type: 'text',
-          text: `你目前在「${member.family.name}」家庭，家庭碼：${member.family.familyCode}\n\n直接打字記帳，例如：\n  午餐 120\n  昨天 晚餐 300\n  公司 Zoom 15.99 美金\n  幫 Apple 記 美髮 1500\n\n也可以一句話轉帳：\n  台新轉 5000 到國泰\n  從臺銀繳國泰卡 24261\n  領現金 3000\n\n拍收據、傳 PDF 帳單也能記。`,
+          text: `你目前在「${member.family.name}」家庭，家庭碼：${member.family.familyCode}\n\n直接打字記帳，例如：\n  午餐 120\n  昨天 晚餐 300\n  公司 Zoom 15.99 美金\n  幫 Apple 記 美髮 1500\n\n也可以一句話轉帳：\n  台新轉 5000 到國泰\n  從臺銀繳國泰卡 24261\n  領現金 3000\n\n拍收據、傳 PDF 帳單也能記。\n\n看病的單據（收據、診斷證明、藥袋）：先打「醫療」再傳照片或 PDF，我會加密存檔、整理成就醫紀錄；有自付金額的收據也會一起記進記帳。`,
         },
       ],
     });
     return;
   }
+
+  // 醫療（12-20）：「醫療」「看病」開頭＝指定下一張圖片或 PDF 是醫療單據
+  if (await handleMedicalText(member, event.replyToken, text)) return;
 
   // 對話改設定（新增帳戶、改帳戶名稱）：有進行中的草稿先當答覆；像設定指令才花一次 AI，其餘直接走記帳
   if (await handleSettingsText(member, event.replyToken, text)) return;

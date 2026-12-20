@@ -12,6 +12,7 @@ import { CONSENT_DECLINED_TEXT } from '../../lib/privacy';
 import { ConsentError, recordReconsent, validateConsentInput, type ConsentInput } from '../../services/privacy-consent';
 import { touchFamilyActive } from '../../services/family-activity';
 import { ensureMemberConsent, sendConsentPrompt } from './privacy';
+import { handleMedicalPostback } from './medical';
 
 // 暫存使用者狀態：等待輸入家庭名稱 / 家庭碼
 // MVP 用 in-memory，正式部署需換 Redis
@@ -48,6 +49,8 @@ export async function handlePostback(event: PostbackEvent): Promise<void> {
 
   // 文字記帳的候選選擇（lp_*）與轉帳確認卡（tr_*：撤銷、改帳戶、改金額、對方確認／拒絕）
   if (action && (await handleLedgerPostback(userId, event.replyToken, action, params))) return;
+
+  if (action && (await handleMedicalPostback(userId, event.replyToken, action, params))) return;
 
   if (action && (await handleSettingsPostback(userId, event.replyToken, action, params))) return;
 

@@ -124,6 +124,29 @@ const PATHS = {
       <path d="M4 21v-1a8 8 0 0 1 16 0v1" />
     </>
   ),
+  // 醫療：十字
+  medical: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <path d="M12 8v8" />
+      <path d="M8 12h8" />
+    </>
+  ),
+  // 上傳：向上箭頭
+  upload: (
+    <>
+      <path d="M12 16V4" />
+      <path d="M7 9l5-5 5 5" />
+      <path d="M4 21h16" />
+    </>
+  ),
+  // 鎖：私人
+  lock: (
+    <>
+      <rect x="4" y="11" width="16" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof PATHS;

@@ -21,6 +21,25 @@ export interface Ownable {
   visibility: Visibility;
 }
 
+// ---- 家庭醫療（12-20）----
+// 醫療文件是特種個資：預設只有「就診人本人」與「上傳者」看得到；上傳者或就診人可改成全家可見。
+// 看不到＝404（不透露存在）；能改的只有上傳者與就診人（全家可見也不給其他人改，避免他人竄改醫療紀錄）。
+export interface MedicalAccessible {
+  uploaderMemberId: string;
+  patientMemberId: string | null;
+  visibility: 'PRIVATE' | 'FAMILY';
+}
+
+export function medicalLevelFor(viewerMemberId: string, doc: MedicalAccessible): 'DETAIL' | 'NONE' {
+  if (doc.uploaderMemberId === viewerMemberId) return 'DETAIL';
+  if (doc.patientMemberId != null && doc.patientMemberId === viewerMemberId) return 'DETAIL';
+  return doc.visibility === 'FAMILY' ? 'DETAIL' : 'NONE';
+}
+
+export function medicalWritableBy(viewerMemberId: string, doc: MedicalAccessible): boolean {
+  return doc.uploaderMemberId === viewerMemberId || (doc.patientMemberId != null && doc.patientMemberId === viewerMemberId);
+}
+
 export interface Instrumented {
   accountId?: string | null;
   creditCardId?: string | null;
@@ -156,6 +175,26 @@ export class AccessScope {
     if (tx.creditCardId) return this.canWriteCard(tx.creditCardId);
     if (tx.accountId) return this.canWriteAccount(tx.accountId);
     return true;
+  }
+
+  /** 醫療文件可見程度（只有 DETAIL／NONE）。 */
+  medicalLevel(doc: MedicalAccessible): 'DETAIL' | 'NONE' {
+    return medicalLevelFor(this.memberId, doc);
+  }
+
+  canWriteMedical(doc: MedicalAccessible): boolean {
+    return medicalWritableBy(this.memberId, doc);
+  }
+
+  /** 看不到 → 404（不透露存在）。 */
+  assertMedicalReadable(doc: MedicalAccessible): void {
+    if (this.medicalLevel(doc) !== 'DETAIL') throw new AccessError(404, 'not_found', 'medical document not found');
+  }
+
+  /** 看不到 → 404；看得到但不是上傳者或就診人 → 403。 */
+  assertMedicalWritable(doc: MedicalAccessible): void {
+    this.assertMedicalReadable(doc);
+    if (!this.canWriteMedical(doc)) throw new AccessError(403, 'not_owner', 'only the uploader or the patient can change this medical document');
   }
 
   /** 列表（明細）只出 DETAIL；總額、報表、分帳、趨勢算 DETAIL＋TOTAL。 */
