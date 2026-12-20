@@ -8,6 +8,7 @@ import { startSchedulers } from './jobs/scheduler';
 import { fxHealth } from './services/fx';
 import { ensureAuditAppendOnly } from './services/audit';
 import { ensurePrivacyConsentAppendOnly } from './services/privacy-consent';
+import { ensureMedicalConsentLogAppendOnly } from './services/medical-consent-log';
 import { fieldKeyFingerprint, fieldKeyStatus } from './lib/field-crypto';
 import { checkFieldKeyAgainstDb, fieldKeyMismatch } from './services/field-key-check';
 
@@ -54,5 +55,10 @@ app.listen(config.port, () => {
   ensurePrivacyConsentAppendOnly().then(
     () => logger.info('privacy consent append-only trigger ensured'),
     (err) => logger.error({ error: err instanceof Error ? err.message : String(err) }, 'privacy consent trigger setup failed'),
+  );
+  // 醫療同意證據只增不改（12-20）：同上，DELETE 只在自助刪除與刪除整個家庭的交易內放行
+  ensureMedicalConsentLogAppendOnly().then(
+    () => logger.info('medical consent log append-only trigger ensured'),
+    (err) => logger.error({ error: err instanceof Error ? err.message : String(err) }, 'medical consent log trigger setup failed'),
   );
 });

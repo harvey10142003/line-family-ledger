@@ -1,8 +1,10 @@
 -- 家庭醫療管理（family-medical-1220）：開機 `prisma db push`（不帶 --accept-data-loss）預期產生的 SQL。
--- 全部是「只加不改」：4 個新列舉、4 張新表（MedicalConsent、MedicalFamilySetting、MedicalDocument、MedicalFile）、索引與外鍵。
+-- 全部是「只加不改」：4 個新列舉、5 張新表（MedicalConsent、MedicalConsentLog、MedicalFamilySetting、MedicalDocument、MedicalFile）、索引與外鍵。
 -- 既有表沒有任何欄位變動（Family 只多一個 Prisma 反向關聯，資料庫沒有變化）。沒有 DROP、沒有改型別。
--- 舊版程式碼不認得這些表，照常運作（回退安全）；但舊映像開機的 db push 會想刪掉這 4 張表而被擋住起不來 →
--- 回退必須 SKIP_DB_PUSH=1（見 rollback.md「家庭醫療」一節）。不要手動 DROP 這 4 張表回退，會丟醫療資料。
+-- 舊版程式碼不認得這些表，照常運作（回退安全）；但舊映像開機的 db push 會想刪掉這 5 張表而被擋住起不來 →
+-- 回退必須 SKIP_DB_PUSH=1（見 rollback.md「家庭醫療」一節）。不要手動 DROP 這 5 張表回退，會丟醫療資料與同意證據。
+-- MedicalConsentLog 的 append-only trigger 不在 db push 內：由程式開機時建立（services/medical-consent-log.ts，
+-- CREATE OR REPLACE FUNCTION ＋ 條件式 CREATE TRIGGER，可重複執行；與 PrivacyConsent、AuditLog 同做法）。
 
 -- CreateEnum
 CREATE TYPE "MedicalDocType" AS ENUM ('OUTPATIENT_RECEIPT', 'INPATIENT_RECEIPT', 'DIAGNOSIS_CERT', 'PRESCRIPTION', 'LAB_REPORT', 'VACCINE', 'REFERRAL', 'INSURANCE_CLAIM', 'OTHER');
@@ -29,10 +31,29 @@ CREATE TABLE "MedicalConsent" (
 );
 
 -- CreateTable
+CREATE TABLE "MedicalConsentLog" (
+    "id" TEXT NOT NULL,
+    "familyId" TEXT NOT NULL,
+    "memberId" TEXT NOT NULL,
+    "lineUserId" TEXT NOT NULL,
+    "action" TEXT NOT NULL,
+    "channel" TEXT NOT NULL,
+    "noticeVersion" TEXT NOT NULL,
+    "noticeSha256" TEXT NOT NULL,
+    "checkboxVersion" TEXT,
+    "documentId" TEXT,
+    "userAgent" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "MedicalConsentLog_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
 CREATE TABLE "MedicalFamilySetting" (
     "familyId" TEXT NOT NULL,
     "reminderEnabled" BOOLEAN NOT NULL DEFAULT true,
     "retentionYears" INTEGER,
+    "showFacilityInNote" BOOLEAN NOT NULL DEFAULT false,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "MedicalFamilySetting_pkey" PRIMARY KEY ("familyId")
@@ -45,6 +66,7 @@ CREATE TABLE "MedicalDocument" (
     "uploaderMemberId" TEXT NOT NULL,
     "patientMemberId" TEXT,
     "requestedPatientMemberId" TEXT,
+    "patientDeclined" BOOLEAN NOT NULL DEFAULT false,
     "visibility" "MedicalVisibility" NOT NULL DEFAULT 'PRIVATE',
     "docType" "MedicalDocType" NOT NULL DEFAULT 'OTHER',
     "status" "MedicalStatus" NOT NULL DEFAULT 'PENDING_MANUAL',
@@ -89,6 +111,12 @@ CREATE UNIQUE INDEX "MedicalConsent_memberId_key" ON "MedicalConsent"("memberId"
 
 -- CreateIndex
 CREATE INDEX "MedicalConsent_familyId_idx" ON "MedicalConsent"("familyId");
+
+-- CreateIndex
+CREATE INDEX "MedicalConsentLog_familyId_idx" ON "MedicalConsentLog"("familyId");
+
+-- CreateIndex
+CREATE INDEX "MedicalConsentLog_memberId_createdAt_idx" ON "MedicalConsentLog"("memberId", "createdAt");
 
 -- CreateIndex
 CREATE INDEX "MedicalDocument_familyId_visitDate_idx" ON "MedicalDocument"("familyId", "visitDate");

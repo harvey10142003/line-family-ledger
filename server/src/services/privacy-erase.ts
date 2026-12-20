@@ -236,6 +236,7 @@ export async function eraseMember(memberId: string, opts: { channel?: 'LIFF' | '
 
     // 7. 同意紀錄（只在這個交易內放行 DELETE）、身分資料
     await allowConsentDelete(tx);
+    await tx.medicalConsentLog.deleteMany({ where: { OR: [{ memberId }, { lineUserId: m.lineUserId }] } }); // 醫療同意證據：只在自助刪除的交易內放行
     await tx.privacyConsent.deleteMany({ where: { OR: [{ memberId }, { lineUserId: m.lineUserId }] } });
     await tx.familyMember.delete({ where: { id: memberId } });
 
@@ -397,6 +398,7 @@ export async function eraseFamily(
     await tx.medicalConsent.deleteMany({ where: { familyId } });
     await tx.medicalFamilySetting.deleteMany({ where: { familyId } });
     await allowConsentDelete(tx);
+    await tx.medicalConsentLog.deleteMany({ where: { familyId } });
     await tx.privacyConsent.deleteMany({ where: { familyId } });
     await tx.familyMember.deleteMany({ where: { familyId } });
     await tx.family.delete({ where: { id: familyId } });

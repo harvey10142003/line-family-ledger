@@ -6,7 +6,8 @@
 // 送 Gemini：只走 ai/gemini.ts → gateway（binaryReason medical_document）；付費層旗標（GEMINI_IMAGE_RECOGNITION_ENABLED）沒開就
 // 不送，文件標「待手動整理」。log 只記長度與類型，不記任何內容。
 // 記帳：自付金額與就診日期都已確認，才自動記一筆「醫療」支出（recordTransaction 單一出口）；醫療紀錄是來源，
-// 同一份文件最多一筆（expenseClaimed 條件更新搶權），備註只放院所名與類型。
+// 同一份文件最多一筆（expenseClaimed 條件更新搶權）；備註預設固定「醫療支出」（不寫院所），全家可見、記在就診人個人帳戶
+// 或家庭設定開啟時才附院所名。就診人還沒同意（requestedPatientMemberId）不記帳、不送 AI，同意後才處理。
 import { createHash, randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
@@ -21,6 +22,7 @@ import {
   MEDICAL_MAX_PAGES,
   MEDICAL_NOTICE_VERSION,
   MEDICAL_TYPE_LABEL,
+  medicalExpenseNote,
   annualSummary,
   claimChecklist,
   isMedicalDocType,
@@ -33,6 +35,7 @@ import {
   type UnverifiedField,
 } from '../lib/medical';
 import { writeAudit, recordAudit } from './audit';
+import { appendMedicalConsentLog, type MedicalConsentChannel } from './medical-consent-log';
 import { recordTransaction } from './transaction';
 import { loadAccessScope } from './access';
 import { resolveAccountId } from './account';
@@ -48,7 +51,8 @@ export type MedicalErrorCode =
   | 'empty'
   | 'bad_field'
   | 'not_found'
-  | 'amount_locked';
+  | 'amount_locked'
+  | 'declaration_required';
 
 export class MedicalError extends Error {
   constructor(public code: MedicalErrorCode, public status: 400 | 403 | 404 | 409 | 413 | 503, message?: string) {
@@ -71,7 +75,15 @@ export async function hasMedicalConsent(memberId: string): Promise<boolean> {
   return (await getMedicalConsent(memberId)).granted;
 }
 
-export async function grantMedicalConsent(member: { id: string; familyId: string }, version: unknown, channel: 'LIFF' | 'LINE'): Promise<void> {
+export interface ConsentEvidence {
+  /** LIFF 路徑記 User-Agent（不記 IP） */
+  userAgent?: string | null;
+}
+
+const logChannel = (c: 'LIFF' | 'LINE'): MedicalConsentChannel => (c === 'LIFF' ? 'liff' : 'line_postback');
+
+/** 同意：MedicalConsent 只是現在狀態；證據寫進 MedicalConsentLog（append-only，含管道、版本、全文雜湊、勾選版本）。 */
+export async function grantMedicalConsent(member: { id: string; familyId: string; lineUserId?: string }, version: unknown, channel: 'LIFF' | 'LINE', ev: ConsentEvidence = {}): Promise<void> {
   if (version !== MEDICAL_NOTICE_VERSION) throw new MedicalError('bad_field', 400, 'notice version mismatch');
   await prisma.$transaction(async (tx) => {
     await tx.medicalConsent.upsert({
@@ -79,14 +91,16 @@ export async function grantMedicalConsent(member: { id: string; familyId: string
       create: { familyId: member.familyId, memberId: member.id, noticeVersion: MEDICAL_NOTICE_VERSION },
       update: { noticeVersion: MEDICAL_NOTICE_VERSION, consentedAt: new Date(), withdrawnAt: null },
     });
+    await appendMedicalConsentLog(tx, member, { action: 'grant', channel: logChannel(channel), noticeVersion: MEDICAL_NOTICE_VERSION, userAgent: ev.userAgent });
     await writeAudit({ familyId: member.familyId, actorMemberId: member.id, channel, action: 'MEDICAL_CONSENT', targetType: 'PRIVACY', targetId: member.id, subjectMemberId: member.id, detail: { noticeVersion: MEDICAL_NOTICE_VERSION } }, tx);
   });
 }
 
-/** 撤回同意：之後不能上傳、不能被登記成就診人。已存的資料不自動刪（要刪請用 eraseMyMedical）。 */
-export async function withdrawMedicalConsent(member: { id: string; familyId: string }, channel: 'LIFF' | 'LINE'): Promise<void> {
+/** 停止使用醫療功能：之後不能上傳、辨識、提醒，也不能被登記成就診人；已存的單據保留，仍可查看、匯出、刪除（要刪請用 eraseMyMedical）。 */
+export async function withdrawMedicalConsent(member: { id: string; familyId: string; lineUserId?: string }, channel: 'LIFF' | 'LINE', ev: ConsentEvidence = {}): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await tx.medicalConsent.updateMany({ where: { memberId: member.id, withdrawnAt: null }, data: { withdrawnAt: new Date() } });
+    await appendMedicalConsentLog(tx, member, { action: 'withdraw', channel: logChannel(channel), noticeVersion: MEDICAL_NOTICE_VERSION, userAgent: ev.userAgent });
     await writeAudit({ familyId: member.familyId, actorMemberId: member.id, channel, action: 'MEDICAL_CONSENT_WITHDRAW', targetType: 'PRIVACY', targetId: member.id, subjectMemberId: member.id }, tx);
   });
 }
@@ -106,14 +120,18 @@ function ensureKey(): void {
 }
 
 // ===== 家庭設定 =====
-export async function getMedicalSettings(familyId: string): Promise<{ reminderEnabled: boolean; retentionYears: number | null }> {
+export async function getMedicalSettings(familyId: string): Promise<{ reminderEnabled: boolean; retentionYears: number | null; showFacilityInNote: boolean }> {
   const s = await prisma.medicalFamilySetting.findUnique({ where: { familyId } });
-  return { reminderEnabled: s?.reminderEnabled ?? true, retentionYears: s?.retentionYears ?? null };
+  return { reminderEnabled: s?.reminderEnabled ?? true, retentionYears: s?.retentionYears ?? null, showFacilityInNote: s?.showFacilityInNote ?? false };
 }
 
-export async function updateMedicalSettings(scope: AccessScope, role: string, body: { reminderEnabled?: unknown; retentionYears?: unknown }) {
+export async function updateMedicalSettings(scope: AccessScope, role: string, body: { reminderEnabled?: unknown; retentionYears?: unknown; showFacilityInNote?: unknown }) {
   if (role !== 'OWNER') throw new AccessError(403, 'not_owner', 'only the family owner can change medical settings');
-  const data: { reminderEnabled?: boolean; retentionYears?: number | null } = {};
+  const data: { reminderEnabled?: boolean; retentionYears?: number | null; showFacilityInNote?: boolean } = {};
+  if (body.showFacilityInNote !== undefined) {
+    if (typeof body.showFacilityInNote !== 'boolean') throw new MedicalError('bad_field', 400);
+    data.showFacilityInNote = body.showFacilityInNote;
+  }
   if (body.reminderEnabled !== undefined) {
     if (typeof body.reminderEnabled !== 'boolean') throw new MedicalError('bad_field', 400);
     data.reminderEnabled = body.reminderEnabled;
@@ -164,6 +182,7 @@ export interface MedicalDocView {
   patientMemberId: string | null;
   patientName: string | null;
   requestedPatientMemberId: string | null;
+  patientDeclined: boolean;
   uploaderMemberId: string;
   uploaderName: string | null;
   canEdit: boolean;
@@ -197,6 +216,7 @@ function toView(doc: DocRow, scope: AccessScope, names: Map<string, string>): Me
     patientMemberId: doc.patientMemberId,
     patientName: doc.patientMemberId ? names.get(doc.patientMemberId) ?? '已離開的成員' : null,
     requestedPatientMemberId: doc.requestedPatientMemberId,
+    patientDeclined: doc.patientDeclined,
     uploaderMemberId: doc.uploaderMemberId,
     uploaderName: names.get(doc.uploaderMemberId) ?? '已離開的成員',
     canEdit: scope.canWriteMedical(doc),
@@ -308,6 +328,8 @@ export async function createDocument(params: {
   source: 'LINE' | 'LIFF';
   patientMemberId?: string | null;
   docType?: MedicalDocTypeKey;
+  /** 替家人上傳聲明（LIFF 上傳畫面必勾；寫進 MedicalConsentLog）。LINE 路徑在按鈕確認時另外記，這裡不傳。 */
+  declaration?: { channel: MedicalConsentChannel; userAgent?: string | null };
 }): Promise<CreateResult> {
   const { scope, uploader } = params;
   if (!(await hasMedicalConsent(uploader.id))) throw new MedicalError('consent_required', 403);
@@ -353,6 +375,7 @@ export async function createDocument(params: {
         data: { id: fid, documentId: docId, sortOrder: order++, mimeType: checked[i].mimeType, byteSize: checked[i].data.length, sha256: hashes[i], data: encryptBytes(checked[i].data, { purpose: 'medical.file', recordId: fid }) },
       });
     }
+    if (params.declaration) await appendMedicalConsentLog(tx, uploader, { action: 'upload_declaration', channel: params.declaration.channel, noticeVersion: MEDICAL_NOTICE_VERSION, documentId: docId, userAgent: params.declaration.userAgent });
     await writeAudit({ familyId: uploader.familyId, actorMemberId: uploader.id, channel: params.source === 'LINE' ? 'LINE' : 'LIFF', action: 'CREATE', targetType: 'MEDICAL_DOCUMENT', targetId: docId, subjectMemberId: patientMemberId ?? uploader.id, detail: { pages: checked.length } }, tx);
   });
   return { id: docId, ...(requested ? { patientConsentRequestedFor: requested } : {}) };
@@ -381,6 +404,8 @@ export interface AnalyzeResult {
   /** 辨識出的姓名對得到的成員還沒同意醫療功能：呼叫端要推播詢問本人 */
   patientConsentRequestedFor?: string;
   patientNeedsPick: boolean;
+  /** 指定的就診人還沒同意：單據只加密存檔，不送 AI、不記帳，等本人同意後才整理 */
+  waitingPatientConsent?: boolean;
 }
 
 async function realMembersWithNames(familyId: string) {
@@ -401,6 +426,16 @@ async function realMembersWithNames(familyId: string) {
 export async function analyzeDocument(params: { docId: string; actorMemberId: string; scope: AccessScope }): Promise<AnalyzeResult> {
   const { scope } = params;
   const doc = await loadWritable(scope, params.docId);
+  // 就診人是還沒同意的成年家人（或已拒絕）：不送 AI（那是他的醫療資料），只加密存檔，等本人同意
+  if (doc.requestedPatientMemberId || doc.patientDeclined) {
+    await prisma.medicalDocument.update({ where: { id: doc.id }, data: { status: 'PENDING_MANUAL' } });
+    return { aiSkipped: true, status: 'PENDING_MANUAL', norm: null, booked: null, patientNeedsPick: false, waitingPatientConsent: !!doc.requestedPatientMemberId };
+  }
+  // 上傳者已停止使用醫療功能：不再送 AI（已存的單據仍可手動整理）
+  if (!(await hasMedicalConsent(doc.uploaderMemberId))) {
+    await prisma.medicalDocument.update({ where: { id: doc.id }, data: { status: 'PENDING_MANUAL' } });
+    return { aiSkipped: true, status: 'PENDING_MANUAL', norm: null, booked: null, patientNeedsPick: !doc.patientMemberId };
+  }
   if (!medicalAiAvailable()) {
     await prisma.medicalDocument.update({ where: { id: doc.id }, data: { status: 'PENDING_MANUAL' } });
     return { aiSkipped: true, status: 'PENDING_MANUAL', norm: null, booked: null, patientNeedsPick: !doc.patientMemberId };
@@ -460,14 +495,22 @@ export async function analyzeDocument(params: { docId: string; actorMemberId: st
 }
 
 // ===== 自動記帳 =====
-export function expenseNote(facility: string | null, docType: MedicalDocTypeKey): string {
-  return `${facility ?? '醫療院所'} ${MEDICAL_TYPE_LABEL[docType]}`.slice(0, 80); // 只放院所名與類型，不放診斷與藥品
+/** 記帳備註：預設「醫療支出」；全家可見、記在就診人自己的個人帳戶、或家庭設定開啟時才附院所名。 */
+export async function expenseNoteFor(doc: { familyId: string; facility: string | null; visibility: string; patientMemberId: string | null }, accountId: string | null): Promise<string> {
+  const setting = await prisma.medicalFamilySetting.findUnique({ where: { familyId: doc.familyId }, select: { showFacilityInNote: true } });
+  let personalOfPatient = false;
+  if (accountId && doc.patientMemberId) {
+    const acc = await prisma.account.findUnique({ where: { id: accountId }, select: { ownerMemberId: true } });
+    personalOfPatient = !!acc?.ownerMemberId && acc.ownerMemberId === doc.patientMemberId;
+  }
+  return medicalExpenseNote({ facility: doc.facility, showFacility: !!setting?.showFacilityInNote || doc.visibility === 'FAMILY' || personalOfPatient });
 }
 
 /** 條件：是收據類、自付金額 > 0 且已確認、就診日期已確認、還沒記過。回記了哪一筆；不符合條件回 null。 */
 export async function maybeBookExpense(docId: string): Promise<{ transactionId: string; amount: number } | null> {
   const doc = await prisma.medicalDocument.findUnique({ where: { id: docId } });
   if (!doc || doc.linkedTransactionId || doc.expenseClaimed) return null;
+  if (doc.requestedPatientMemberId || doc.patientDeclined) return null; // 就診人還沒同意（或不同意）：不記帳，同意後才記
   const amount = num(doc.selfPayAmount);
   if (!isReceiptType(doc.docType) || amount === null || amount <= 0 || !doc.visitDate) return null;
   if (doc.unverified.includes('selfPayAmount') || doc.unverified.includes('visitDate')) return null;
@@ -478,10 +521,11 @@ export async function maybeBookExpense(docId: string): Promise<{ transactionId: 
   try {
     const scope = await loadAccessScope(doc.familyId, doc.uploaderMemberId);
     const accountId = await resolveAccountId(doc.familyId, null, scope);
+    const note = await expenseNoteFor(doc, accountId);
     const tx = await recordTransaction({
       familyId: doc.familyId,
       memberId: doc.uploaderMemberId,
-      parsed: { amount, type: 'EXPENSE', categoryName: '醫療', note: expenseNote(doc.facility, doc.docType) },
+      parsed: { amount, type: 'EXPENSE', categoryName: '醫療', note },
       source: doc.source === 'LINE' ? 'PHOTO' : 'MANUAL', // 不新增列舉值（回退安全）；來源以 MedicalDocument.linkedTransactionId 為準
       paidAt: doc.visitDate,
       accountId,
@@ -496,13 +540,16 @@ export async function maybeBookExpense(docId: string): Promise<{ transactionId: 
   }
 }
 
-async function syncLinkedTransaction(doc: { id: string; familyId: string; linkedTransactionId: string | null; selfPayAmount: Prisma.Decimal | null; visitDate: Date | null; facility: string | null; docType: MedicalDocTypeKey }): Promise<void> {
+async function syncLinkedTransaction(doc: { id: string; familyId: string; linkedTransactionId: string | null; selfPayAmount: Prisma.Decimal | null; visitDate: Date | null; facility: string | null; visibility: string; patientMemberId: string | null }): Promise<void> {
   if (!doc.linkedTransactionId) return;
+  const t = await prisma.transaction.findFirst({ where: { id: doc.linkedTransactionId, familyId: doc.familyId }, select: { accountId: true } });
+  if (!t) return;
   const amount = num(doc.selfPayAmount);
-  if (amount === null || amount <= 0) return;
+  // 備註跟著可見範圍、就診人與設定同步（改成全家可見才附院所名；改回私人就拿掉）
+  const note = await expenseNoteFor(doc, t.accountId);
   await prisma.transaction.updateMany({
     where: { id: doc.linkedTransactionId, familyId: doc.familyId },
-    data: { amount, note: expenseNote(doc.facility, doc.docType), ...(doc.visitDate ? { paidAt: doc.visitDate } : {}) },
+    data: { note, ...(amount !== null && amount > 0 ? { amount } : {}), ...(doc.visitDate ? { paidAt: doc.visitDate } : {}) },
   });
 }
 
@@ -591,6 +638,7 @@ export async function updateDocument(scope: AccessScope, id: string, body: Recor
     if (pid === null || pid === '') {
       data.patientMemberId = null;
       data.requestedPatientMemberId = null;
+      data.patientDeclined = false;
       unverified.add('patient');
     } else if (typeof pid === 'string') {
       const target = await prisma.familyMember.findFirst({ where: { id: pid, familyId: scope.familyId, isPlaceholder: false } });
@@ -598,10 +646,12 @@ export async function updateDocument(scope: AccessScope, id: string, body: Recor
       if (target.id === scope.memberId || (await hasMedicalConsent(target.id))) {
         data.patientMemberId = target.id;
         data.requestedPatientMemberId = null;
+        data.patientDeclined = false;
         unverified.delete('patient');
       } else {
         // 對方還沒同意：不登記，先問本人
         data.requestedPatientMemberId = target.id;
+        data.patientDeclined = false;
         consentFor = target.id;
       }
     } else throw new MedicalError('bad_field', 400);
@@ -630,17 +680,39 @@ export async function updateDocument(scope: AccessScope, id: string, body: Recor
   return { doc: toView(fresh, scope, await memberNames(scope.familyId)), booked, ...(consentFor ? { patientConsentRequestedFor: consentFor } : {}) };
 }
 
-/** 被指定為就診人的本人回覆（LINE 按鈕）：同意＝先寫醫療同意，再登記為就診人。 */
-export async function answerPatientRequest(member: { id: string; familyId: string }, docId: string, accept: boolean): Promise<'ok' | 'declined' | 'gone'> {
+/**
+ * 被指定為就診人的本人回覆（LINE 按鈕）。
+ * 同意：先寫醫療同意與證據，再登記為就診人；之前因為沒同意而沒送 AI、沒記帳的，現在補整理與記帳。
+ * 不同意：不登記，單據標「就診人不同意登記」（只有上傳者看得到），呼叫端要通知上傳者（不含醫療內容）。
+ */
+export async function answerPatientRequest(member: { id: string; familyId: string; lineUserId?: string }, docId: string, accept: boolean): Promise<'ok' | 'declined' | 'gone'> {
   const doc = await prisma.medicalDocument.findFirst({ where: { id: docId, familyId: member.familyId, requestedPatientMemberId: member.id } });
   if (!doc) return 'gone';
   if (!accept) {
-    await prisma.medicalDocument.update({ where: { id: docId }, data: { requestedPatientMemberId: null } });
+    await prisma.$transaction(async (tx) => {
+      await tx.medicalDocument.update({ where: { id: docId }, data: { requestedPatientMemberId: null, patientDeclined: true } });
+      await appendMedicalConsentLog(tx, member, { action: 'patient_decline', channel: 'line_postback', noticeVersion: MEDICAL_NOTICE_VERSION, documentId: docId });
+      await writeAudit({ familyId: member.familyId, actorMemberId: member.id, channel: 'LINE', action: 'EDIT', targetType: 'MEDICAL_DOCUMENT', targetId: docId, subjectMemberId: member.id, detail: { fields: ['patientDeclined'] } }, tx);
+    });
     return 'declined';
   }
   await grantMedicalConsent(member, MEDICAL_NOTICE_VERSION, 'LINE');
   const unv = doc.unverified.filter((x) => x !== 'patient');
-  await prisma.medicalDocument.update({ where: { id: docId }, data: { patientMemberId: member.id, requestedPatientMemberId: null, unverified: unv, status: unv.length ? 'NEEDS_REVIEW' : 'READY' } });
+  await prisma.$transaction(async (tx) => {
+    await tx.medicalDocument.update({ where: { id: docId }, data: { patientMemberId: member.id, requestedPatientMemberId: null, patientDeclined: false, unverified: unv, status: unv.length ? 'NEEDS_REVIEW' : 'READY' } });
+    await appendMedicalConsentLog(tx, member, { action: 'patient_accept', channel: 'line_postback', noticeVersion: MEDICAL_NOTICE_VERSION, documentId: docId });
+  });
+  // 本人同意了：補整理（還沒送過 AI 才送）與記帳。失敗不影響同意本身，單據留在待手動整理
+  try {
+    if (!doc.aiSent && medicalAiAvailable()) {
+      const scope = await loadAccessScope(doc.familyId, doc.uploaderMemberId);
+      await analyzeDocument({ docId, actorMemberId: doc.uploaderMemberId, scope });
+    } else {
+      await maybeBookExpense(docId);
+    }
+  } catch (err) {
+    logger.error({ error: err instanceof Error ? err.name : typeof err, docId }, 'medical post-consent analyze failed');
+  }
   return 'ok';
 }
 
@@ -728,10 +800,11 @@ export async function eraseMemberMedical(tx: Prisma.TransactionClient, familyId:
 }
 
 /** 成員自己按「撤回並刪除我的醫療資料」。 */
-export async function eraseMyMedical(member: { id: string; familyId: string }): Promise<{ deleted: number; handedOver: number }> {
+export async function eraseMyMedical(member: { id: string; familyId: string; lineUserId?: string }, ev: ConsentEvidence = {}): Promise<{ deleted: number; handedOver: number }> {
   return prisma.$transaction(async (tx) => {
     const r = await eraseMemberMedical(tx, member.familyId, member.id);
     await tx.medicalConsent.updateMany({ where: { memberId: member.id, withdrawnAt: null }, data: { withdrawnAt: new Date() } });
+    await appendMedicalConsentLog(tx, member, { action: 'withdraw_erase', channel: 'liff', noticeVersion: MEDICAL_NOTICE_VERSION, userAgent: ev.userAgent });
     await writeAudit({ familyId: member.familyId, actorMemberId: member.id, channel: 'LIFF', action: 'MEDICAL_ERASE', targetType: 'PRIVACY', targetId: member.id, subjectMemberId: member.id, detail: { deleted: r.deleted, handedOver: r.handedOver } }, tx);
     return r;
   });

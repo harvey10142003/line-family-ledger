@@ -85,15 +85,16 @@ schema 只加不改（Receipt 加表頭欄位、新表 `ReceiptItem`，預期 SQ
 
 ### 家庭醫療管理（12-20，feat/family-medical-1220）多出來的檢查
 
-schema 只加不改：4 個新列舉、4 張新表（`MedicalConsent`、`MedicalFamilySetting`、`MedicalDocument`、`MedicalFile`），既有表沒有欄位變動
+schema 只加不改：4 個新列舉、5 張新表（`MedicalConsent`、`MedicalConsentLog`、`MedicalFamilySetting`、`MedicalDocument`、`MedicalFile`），既有表沒有欄位變動
 （預期 SQL 見 `family-medical-1220-expected-db-push.sql`）。舊程式不讀這些表，**回退到 d4e407a 不會壞、記帳數字也不變**。
 
-1. **回退一律 `SKIP_DB_PUSH=1`**（或 compose `command` 覆寫，同上表）：舊映像開機的 `prisma db push` 會想刪掉這 4 張表。
+1. **回退一律 `SKIP_DB_PUSH=1`**（或 compose `command` 覆寫，同上表）：舊映像開機的 `prisma db push` 會想刪掉這 5 張表。
    表裡有醫療資料時 push 會被擋、容器起不來；**不要加 `--accept-data-loss`，也不要手動 DROP**（會丟醫療單據與原檔，且不可復原）。
-2. **回退後的資料狀態**：新版自動記的「醫療」支出（`Transaction.note` 只有院所名與類型）留在記帳裡，照常顯示；醫療頁、回診提醒、
+2. **回退後的資料狀態**：新版自動記的「醫療」支出（`Transaction.note` 預設只有「醫療支出」，全家可見等條件才附院所名）留在記帳裡，照常顯示；醫療頁、回診提醒、
    醫療保存年限清除都停擺（舊程式不認得）。往前再部署回新版，資料原樣在。
-3. **金鑰**：醫療原檔與診斷欄位用 `LEDGER_FIELD_KEY` 加密。回退到「沒有醫療功能」的舊版不需要金鑰，但**金鑰絕不能丟**：
+3. **同意證據表**：`MedicalConsentLog` 有 append-only trigger（開機由程式建立，回退後留著無害）；回退期間不會有新的同意紀錄（舊程式沒有醫療功能），**不要為了回退手動 DROP 這張表或 TRUNCATE**（trigger 會擋，且那是個資法第 6 條同意的證據）。
+4. **金鑰**：醫療原檔與診斷欄位用 `LEDGER_FIELD_KEY` 加密。回退到「沒有醫療功能」的舊版不需要金鑰，但**金鑰絕不能丟**：
    換機、輪替都要帶同一把（舊版本留在 `LEDGER_FIELD_KEYS_OLD`），遺失＝所有醫療原檔與診斷永遠解不開。輪替腳本 `rotate-field-key` 已涵蓋醫療欄位與原檔。
-4. **資料庫變大**：原檔以 bytea 存在資料庫（單檔上限 8 MB、一份最多 6 頁）。換版前的 pg_dump、備份時間會隨之增加；
+5. **資料庫變大**：原檔以 bytea 存在資料庫（單檔上限 8 MB、一份最多 6 頁）。換版前的 pg_dump、備份時間會隨之增加；
    上線後觀察 `pg_total_relation_size('"MedicalFile"')`。
-5. **隱私**：回退不會刪醫療資料；要整個移除功能（不只是回退程式）需 Shark 決定，並走 `eraseFamily`／成員自助刪除，不要直接 SQL。
+6. **隱私**：回退不會刪醫療資料；要整個移除功能（不只是回退程式）需 Shark 決定，並走 `eraseFamily`／成員自助刪除，不要直接 SQL。

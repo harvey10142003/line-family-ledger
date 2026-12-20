@@ -791,10 +791,32 @@ model MedicalConsent {
   @@index([familyId])
 }
 
+// 同意證據（只增不改）：每一次同意、撤回、就診人同意或拒絕、替家人上傳聲明各一列。
+// 不掛外鍵；UPDATE 與 TRUNCATE 由 trigger 擋、DELETE 只在自助刪除與刪除整個家庭的交易內放行（services/medical-consent-log.ts）。
+// 不記 IP；LIFF 路徑記 User-Agent。MedicalConsent 只是「現在狀態」，證據以這張表為準。
+model MedicalConsentLog {
+  id             String   @id @default(cuid())
+  familyId       String
+  memberId       String
+  lineUserId     String
+  action         String // grant／withdraw／withdraw_erase／patient_accept／patient_decline／upload_declaration
+  channel        String // liff／line_postback
+  noticeVersion  String
+  noticeSha256   String // 同意當下告知全文的雜湊（medical-notices.json 該版本物件）
+  checkboxVersion String? // 勾選或聲明文字的版本
+  documentId     String? // patient_*、upload_declaration 對應的文件
+  userAgent      String? // 只有 liff 路徑
+  createdAt      DateTime @default(now())
+
+  @@index([familyId])
+  @@index([memberId, createdAt])
+}
+
 model MedicalFamilySetting {
   familyId         String   @id
   reminderEnabled  Boolean  @default(true) // 回診提醒（前一天 09:00 推給就診人）
   retentionYears   Int? // 自動刪除幾年前的醫療文件；null＝不自動刪（自己刪或離開家庭才刪）
+  showFacilityInNote Boolean @default(false) // 自動記帳的備註要不要附院所名（預設不附，固定寫「醫療支出」）
   updatedAt        DateTime @updatedAt
 }
 
@@ -804,6 +826,7 @@ model MedicalDocument {
   uploaderMemberId String
   patientMemberId  String? // null＝就診人還沒確認（只有上傳者看得到）
   requestedPatientMemberId String? // 上傳者指定的就診人還沒同意醫療功能：已推播詢問本人，同意後才寫進 patientMemberId
+  patientDeclined  Boolean           @default(false) // 被指定的就診人表示不同意登記（只有上傳者看得到，建議刪除）
   visibility       MedicalVisibility @default(PRIVATE)
   docType          MedicalDocType    @default(OTHER)
   status           MedicalStatus     @default(PENDING_MANUAL)

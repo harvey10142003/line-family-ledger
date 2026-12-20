@@ -6,13 +6,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiBlobUrl, apiDeleteResult, apiDownload, apiGet, apiSendResult, apiUploadResult } from '@/lib/api';
 import { Icon } from '@/components/Icon';
 import MedicalNotice from '@/components/MedicalNotice';
-import { MEDICAL_NOTICE_VERSION } from '@/lib/medical-notice';
+import { MEDICAL_CONSENT_CHECKBOX, MEDICAL_NOTICE_VERSION, MEDICAL_UPLOAD_DECLARATION } from '@/lib/medical-notice';
 
 type Member = { id: string; name: string; consented: boolean; isMe: boolean };
 type Status = {
   noticeVersion: string;
-  consent: { granted: boolean };
-  settings: { reminderEnabled: boolean; retentionYears: number | null };
+  consent: { granted: boolean; version: string | null };
+  settings: { reminderEnabled: boolean; retentionYears: number | null; showFacilityInNote: boolean };
   isOwner: boolean;
   ai: { available: boolean };
   keyReady: boolean;
@@ -28,6 +28,7 @@ type Doc = {
   patientMemberId: string | null;
   patientName: string | null;
   requestedPatientMemberId: string | null;
+  patientDeclined: boolean;
   uploaderName: string | null;
   canEdit: boolean;
   visitDate: string | null;
@@ -58,6 +59,7 @@ const ERR: Record<string, string> = {
   file_too_large: '檔案太大（上限 8 MB）',
   too_many_pages: '一份單據最多 6 頁',
   amount_locked: '這筆金額已連動記帳，要清空請先刪除那筆支出',
+  declaration_required: '請先勾選上傳聲明',
 };
 
 // 手機照片先縮小再傳（長邊 2000px、JPEG）：省流量、也避開上傳上限
@@ -99,7 +101,9 @@ export default function MedicalSection({ userId }: { userId: string }) {
 
   if (err) return <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{err}</p>;
   if (!status) return <p className="text-center text-sm text-gray-400">載入中…</p>;
-  if (!status.consent.granted) return <ConsentCard onDone={loadStatus} />;
+  // 從沒同意過 → 只出同意畫面；停止使用（或告知改版需重新同意）→ 已存的單據照樣能看、匯出、刪除，只是不能上傳
+  const stopped = !status.consent.granted && status.consent.version !== null;
+  if (!status.consent.granted && !stopped) return <ConsentCard onDone={loadStatus} />;
 
   const tabs = [
     { k: 'list', label: '紀錄' },
@@ -109,6 +113,7 @@ export default function MedicalSection({ userId }: { userId: string }) {
   ] as const;
   return (
     <div className="space-y-3">
+      {stopped && <StoppedBanner onDone={loadStatus} />}
       <div className="flex gap-1 rounded-lg bg-white p-1 shadow-sm">
         {tabs.map((t) => (
           <button key={t.k} onClick={() => setSub(t.k)} className={`flex-1 rounded-md py-2 text-sm font-medium ${sub === t.k ? 'bg-indigo-500 text-white' : 'text-gray-600'}`}>
@@ -116,7 +121,7 @@ export default function MedicalSection({ userId }: { userId: string }) {
           </button>
         ))}
       </div>
-      {sub === 'list' && <MedicalList status={status} />}
+      {sub === 'list' && <MedicalList status={status} readOnly={stopped} />}
       {sub === 'year' && <MedicalYear status={status} />}
       {sub === 'claims' && <MedicalClaims />}
       {sub === 'settings' && <MedicalSettings status={status} onChanged={loadStatus} />}
@@ -125,6 +130,16 @@ export default function MedicalSection({ userId }: { userId: string }) {
 }
 
 // ---------- 同意 ----------
+function StoppedBanner({ onDone }: { onDone: () => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="space-y-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+      <p>你目前停止使用醫療功能（或告知內容已更新，需要重新同意）：不能上傳、辨識、收到回診提醒，也不會被登記為就診人。已存的單據仍可查看、匯出、刪除。</p>
+      {!open ? <button onClick={() => setOpen(true)} className="w-full rounded-lg bg-white px-4 py-2 text-sm font-medium text-indigo-700">重新同意並開始使用</button> : <ConsentCard onDone={onDone} />}
+    </section>
+  );
+}
+
 function ConsentCard({ onDone }: { onDone: () => void }) {
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -143,7 +158,7 @@ function ConsentCard({ onDone }: { onDone: () => void }) {
       <div className="max-h-72 overflow-y-auto rounded-lg border border-gray-100 p-3"><MedicalNotice heading={false} /></div>
       <label className="flex items-start gap-2 rounded-lg bg-gray-50 p-3 text-sm text-gray-700">
         <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} className="mt-1" />
-        <span>我已閱讀並同意上述醫療功能補充告知（v{MEDICAL_NOTICE_VERSION}），同意將我的醫療單據加密保存並送交 AI 服務辨識</span>
+        <span>{MEDICAL_CONSENT_CHECKBOX}</span>
       </label>
       <button onClick={go} disabled={!checked || busy} className="w-full rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{busy ? '儲存中…' : '同意並開始使用'}</button>
       {msg && <p className="text-sm text-red-600">{msg}</p>}
@@ -152,7 +167,7 @@ function ConsentCard({ onDone }: { onDone: () => void }) {
 }
 
 // ---------- 紀錄 ----------
-function MedicalList({ status }: { status: Status }) {
+function MedicalList({ status, readOnly = false }: { status: Status; readOnly?: boolean }) {
   const [docs, setDocs] = useState<Doc[] | null>(null);
   const [filter, setFilter] = useState({ patient: '', type: '', year: '', facility: '' });
   const [open, setOpen] = useState<string | null>(null);
@@ -179,7 +194,7 @@ function MedicalList({ status }: { status: Status }) {
 
   return (
     <>
-      <UploadCard status={status} onUploaded={() => setRev((r) => r + 1)} />
+      {!readOnly && <UploadCard status={status} onUploaded={() => setRev((r) => r + 1)} />}
       <section className="grid grid-cols-2 gap-2 rounded-lg bg-white p-3 shadow-sm">
         <select value={filter.patient} onChange={(e) => setFilter({ ...filter, patient: e.target.value })} className="rounded border border-gray-200 px-2 py-2 text-sm">
           <option value="">全部成員</option>
@@ -216,6 +231,7 @@ function MedicalList({ status }: { status: Status }) {
                       <p className="shrink-0 text-sm font-semibold">{d.selfPayAmount != null ? ntd(d.selfPayAmount) : ''}</p>
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-1">
+                      {d.patientDeclined && <Badge tone="amber">就診人不同意登記</Badge>}
                       {d.status === 'PENDING_MANUAL' && <Badge tone="amber">待手動整理</Badge>}
                       {d.unverified.length > 0 && d.status !== 'PENDING_MANUAL' && <Badge tone="amber">待確認 {d.unverified.map((u) => FIELD_LABEL[u] ?? u).join('、')}</Badge>}
                       {d.visibility === 'FAMILY' ? <Badge tone="indigo">全家可見</Badge> : <Badge><Icon name="lock" size={11} /> 僅本人與上傳者</Badge>}
@@ -239,6 +255,7 @@ function UploadCard({ status, onUploaded }: { status: Status; onUploaded: () => 
   const me = status.members.find((m) => m.isMe);
   const [patient, setPatient] = useState(me?.id ?? '');
   const [merge, setMerge] = useState(false);
+  const [declared, setDeclared] = useState(false); // 替家人上傳聲明：必勾
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -254,7 +271,7 @@ function UploadCard({ status, onUploaded }: { status: Status; onUploaded: () => 
       let paused = false;
       for (const g of groups) {
         setBusy(`上傳中 ${done + 1}／${groups.length}`);
-        const first = await apiUploadResult<{ id: string; duplicateOf?: string }>(`/api/liff/medical/documents${patient ? `?patientMemberId=${encodeURIComponent(patient)}` : ''}`, await shrinkImage(g[0]));
+        const first = await apiUploadResult<{ id: string; duplicateOf?: string }>(`/api/liff/medical/documents?declared=1${patient ? `&patientMemberId=${encodeURIComponent(patient)}` : ''}`, await shrinkImage(g[0]));
         if (!first.ok) throw new Error(errText(first));
         if (first.data.duplicateOf) {
           setMsg('其中一份之前已經上傳過了，沒有重複建立');
@@ -290,10 +307,11 @@ function UploadCard({ status, onUploaded }: { status: Status; onUploaded: () => 
           {status.members.map((m) => <option key={m.id} value={m.id}>{m.name}{m.isMe ? '（我）' : m.consented ? '' : '（尚未同意，會先問本人）'}</option>)}
         </select>
       </label>
+      <label className="flex items-start gap-2 rounded bg-gray-50 p-2 text-xs text-gray-700"><input type="checkbox" checked={declared} onChange={(e) => setDeclared(e.target.checked)} className="mt-0.5" /><span>{MEDICAL_UPLOAD_DECLARATION}</span></label>
       <label className="flex items-center gap-2 text-xs text-gray-600"><input type="checkbox" checked={merge} onChange={(e) => setMerge(e.target.checked)} />選的多張是同一份單據的不同頁（最多 6 頁）</label>
-      <label className={`flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white ${busy || !status.keyReady ? 'pointer-events-none opacity-50' : ''}`}>
+      <label className={`flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-3 text-sm font-medium text-white ${busy || !status.keyReady || !declared ? 'pointer-events-none opacity-50' : ''}`}>
         <Icon name="upload" size={16} />{busy ?? '選擇照片或 PDF（可多張）'}
-        <input type="file" accept="image/*,application/pdf" multiple className="hidden" disabled={!!busy || !status.keyReady} onChange={(e) => { onFiles(e.target.files); e.target.value = ''; }} />
+        <input type="file" accept="image/*,application/pdf" multiple className="hidden" disabled={!!busy || !status.keyReady || !declared} onChange={(e) => { onFiles(e.target.files); e.target.value = ''; }} />
       </label>
       {msg && <p className="text-xs text-gray-600">{msg}</p>}
     </section>
@@ -368,6 +386,7 @@ function DetailSheet({ id, status, onClose, onChanged }: { id: string; status: S
         {!doc ? <p className="text-sm text-gray-400">{msg ?? '載入中…'}</p> : (
           <div className="space-y-3">
             {doc.status === 'PENDING_MANUAL' && <p className="rounded bg-amber-50 p-2 text-xs text-amber-800">這份單據待手動整理{status.ai.available ? '' : '（目前暫停影像辨識）'}：請填日期、院所與金額。</p>}
+            {doc.patientDeclined && <p className="rounded bg-amber-50 p-2 text-xs text-amber-800">就診人表示不同意登記，這份單據只有你看得到，也沒有送 AI 辨識或記帳。建議直接刪除。</p>}
             {doc.requestedPatientMemberId && <p className="rounded bg-indigo-50 p-2 text-xs text-indigo-800">已請被指定的就診人本人同意；同意前只有上傳者看得到。</p>}
             <div className="flex gap-2 overflow-x-auto">
               {thumbs.map((t) => t.url ? (t.mime === 'application/pdf'
@@ -404,7 +423,7 @@ function DetailSheet({ id, status, onClose, onChanged }: { id: string; status: S
                 </select>
               </label>
             </div>
-            {doc.linkedTransactionId && <p className="rounded bg-emerald-50 p-2 text-xs text-emerald-800">這份單據已自動記一筆醫療支出（備註只有院所名與類型）。改自付金額會一起更新那筆支出。</p>}
+            {doc.linkedTransactionId && <p className="rounded bg-emerald-50 p-2 text-xs text-emerald-800">這份單據已自動記一筆醫療支出（備註只寫「醫療支出」，全家可見或記在就診人個人帳戶時才附院所名）。改自付金額會一起更新那筆支出。</p>}
             <p className="text-xs text-gray-400">上傳者：{doc.uploaderName}</p>
             {msg && <p className="text-sm text-indigo-700">{msg}</p>}
             {!ro && (
@@ -505,7 +524,7 @@ function MedicalSettings({ status, onChanged }: { status: Status; onChanged: () 
   const withdraw = async (eraseData: boolean) => {
     if (eraseData && !window.confirm('會刪除你作為就診人的全部單據（含原檔），你上傳但就診人是其他家人的單據改由對方保管。確定？')) return;
     const r = await apiSendResult('POST', '/api/liff/medical/consent/withdraw', { eraseData });
-    setMsg(r.ok ? '已撤回同意' : '操作失敗');
+    setMsg(r.ok ? (eraseData ? '已停止使用並刪除你的醫療資料' : '已停止使用醫療功能，已存的單據保留') : '操作失敗');
     onChanged();
   };
   return (
@@ -513,6 +532,7 @@ function MedicalSettings({ status, onChanged }: { status: Status; onChanged: () 
       <div>
         <h3 className="text-sm font-semibold text-gray-700">家庭設定{status.isOwner ? '' : '（只有家庭建立者可修改）'}</h3>
         <label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" disabled={!status.isOwner} checked={status.settings.reminderEnabled} onChange={(e) => put({ reminderEnabled: e.target.checked })} />回診提醒（前一天早上 9 點推給就診人）</label>
+        <label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" disabled={!status.isOwner} checked={status.settings.showFacilityInNote} onChange={(e) => put({ showFacilityInNote: e.target.checked })} />記帳備註顯示院所（預設關：備註只寫「醫療支出」）</label>
         <div className="mt-2 flex items-center gap-2 text-sm">
           <span>自動刪除</span>
           <select disabled={!status.isOwner} value={years} onChange={(e) => { setYears(e.target.value); put({ retentionYears: e.target.value ? Number(e.target.value) : null }); }} className="rounded border border-gray-200 px-2 py-1">
@@ -523,11 +543,11 @@ function MedicalSettings({ status, onChanged }: { status: Status; onChanged: () 
       </div>
       <div className="space-y-2 border-t border-gray-100 pt-3">
         <h3 className="text-sm font-semibold text-gray-700">我的醫療同意</h3>
-        <p className="text-xs text-gray-500">撤回後不能再上傳，也不會被登記成就診人。已存的單據不會自動刪除，需要的話選下面的「撤回並刪除」。</p>
-        <button onClick={() => withdraw(false)} className="w-full rounded-lg border border-gray-200 px-4 py-3 text-sm">撤回同意（保留已存資料）</button>
+        <p className="text-xs text-gray-500">「停止使用」之後：不能再上傳、辨識，也不會收到回診提醒，不會被登記成就診人；已存的單據保留，仍可查看、匯出、刪除。要連資料一起刪，選下面的「撤回並刪除」。</p>
+        <button onClick={() => withdraw(false)} className="w-full rounded-lg border border-gray-200 px-4 py-3 text-sm">停止使用醫療功能（保留已存單據）</button>
         <button onClick={() => withdraw(true)} className="w-full rounded-lg border border-red-200 px-4 py-3 text-sm text-red-600">撤回並刪除我的醫療資料</button>
       </div>
-      <p className="text-xs text-gray-400"><a href="/privacy#medical" target="_blank" rel="noreferrer" className="underline">醫療功能補充告知</a>（v{MEDICAL_NOTICE_VERSION}）</p>
+      <p className="text-xs text-gray-400"><a href="/privacy#medical" target="_blank" rel="noreferrer" className="underline">醫療功能補充告知</a>（v{MEDICAL_NOTICE_VERSION}）　<a href="/privacy/medical/v1.0" target="_blank" rel="noreferrer" className="underline">舊版 v1.0</a></p>
       {msg && <p className="text-sm text-indigo-700">{msg}</p>}
     </section>
   );

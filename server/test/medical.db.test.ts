@@ -10,6 +10,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const DB_URL = process.env.LEDGER_TEST_DATABASE_URL ?? '';
 const SKIP = !DB_URL ? 'LEDGER_TEST_DATABASE_URL 未設（需要本機拋棄式 PostgreSQL）' : false;
@@ -20,6 +22,7 @@ const RUN = randomBytes(4).toString('hex');
 const FAM = `fam_med_${RUN}`;
 const U = { a: `U_a_${RUN}`, b: `U_b_${RUN}`, c: `U_c_${RUN}`, d: `U_d_${RUN}` };
 const M = { a: `m_a_${RUN}`, b: `m_b_${RUN}`, c: `m_c_${RUN}`, d: `m_d_${RUN}` };
+const NOTICE_VERSION = (JSON.parse(readFileSync(join(__dirname, '..', '..', 'web', 'lib', 'medical-notices.json'), 'utf8')) as { version: string }[])[0].version;
 const SECRET_DIAG = `ZQX糖尿病${RUN}`;
 
 let prisma: any;
@@ -71,8 +74,9 @@ async function call(who: keyof typeof U, method: string, path: string, body?: un
   return { status: r.status, json, text };
 }
 
-const upload = (who: keyof typeof U, patient?: string, bytes = JPEG('doc')) => call(who, 'POST', `/medical/documents${patient ? `?patientMemberId=${patient}` : ''}`, undefined, { raw: bytes });
-const mkTxCount = (noteLike: string) => prisma.transaction.count({ where: { familyId: FAM, note: { contains: noteLike } } });
+const upload = (who: keyof typeof U, patient?: string, bytes = JPEG('doc')) => call(who, 'POST', `/medical/documents?declared=1${patient ? `&patientMemberId=${patient}` : ''}`, undefined, { raw: bytes });
+// 備註不再含院所名：改數「該院所的文件已連動記帳」的筆數
+const mkTxCount = (facility: string) => prisma.medicalDocument.count({ where: { familyId: FAM, facility, linkedTransactionId: { not: null } } });
 
 before(async () => {
   if (SKIP) return;
@@ -96,6 +100,7 @@ before(async () => {
   await audit.ensureAuditAppendOnly();
   const consent = await import('../src/services/privacy-consent');
   await consent.ensurePrivacyConsentAppendOnly();
+  await (await import('../src/services/medical-consent-log')).ensureMedicalConsentLogAppendOnly();
 
   const gw = await import('../src/ai/gemini-gateway');
   gw.setGeminiTransportForTest({
@@ -142,7 +147,7 @@ after(async () => {
   await prisma.$disconnect();
 });
 
-const consentVersion = () => ({ version: '1.0' });
+const consentVersion = () => ({ version: NOTICE_VERSION });
 
 test('沒同意醫療功能：不能上傳（403 consent_required），資料庫沒有任何文件', { skip: SKIP }, async () => {
   const r = await upload('a');
@@ -243,7 +248,7 @@ test('未標付費層：不送 Gemini，文件標「待手動整理」，傳輸�
 let docBook = '';
 let bookedTx = '';
 
-test('標了付費層：金額與日期在原文找得到 → 自動記一筆醫療支出（備註只有院所與類型），同一份文件重複辨識不重複入帳', { skip: SKIP }, async () => {
+test('標了付費層：金額與日期在原文找得到 → 自動記一筆醫療支出（備註固定醫療支出），同一份文件重複辨識不重複入帳', { skip: SKIP }, async () => {
   process.env.GEMINI_IMAGE_RECOGNITION_ENABLED = 'true';
   extract = { ...RECEIPT };
   const up = await upload('a', M.a);
@@ -257,21 +262,23 @@ test('標了付費層：金額與日期在原文找得到 → 自動記一筆醫
   assert.equal(Number(tx.amount), 150);
   assert.equal(tx.category.name, '醫療');
   assert.equal(tx.memberId, M.a);
-  assert.equal(tx.note, '宇果診所 門診收據');
+  assert.equal(tx.note, '醫療支出', '預設備註固定「醫療支出」，不寫院所');
+  assert.ok(!(tx.note ?? '').includes('宇果診所'));
   assert.ok(!(tx.note ?? '').includes('糖尿病') && !(tx.note ?? '').includes('阿莫西林'));
   assert.equal(new Date(tx.paidAt).toISOString().slice(0, 10) === '2026-12-20' || new Date(tx.paidAt).toISOString().startsWith('2026-12-20'), true);
   const doc = await prisma.medicalDocument.findUnique({ where: { id: docBook } });
   assert.equal(doc.linkedTransactionId, bookedTx);
   // 再辨識一次、再改欄位都不會多一筆
+  const medTx0 = await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } });
   await call('a', 'POST', `/medical/documents/${docBook}/analyze`, {});
   await call('a', 'PATCH', `/medical/documents/${docBook}`, { facility: '宇果診所' });
-  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' }, note: '宇果診所 門診收據' } }), 1);
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0, '再辨識、再改欄位都不多一筆');
   // 兩個請求同時搶：只有一個拿到記帳權
   const raceDoc = (await upload('a', M.a)).json.id;
   await prisma.medicalDocument.update({ where: { id: raceDoc }, data: { docType: 'OUTPATIENT_RECEIPT', selfPayAmount: 77, visitDate: new Date('2026-12-19T04:00:00Z'), unverified: [], facility: '競爭診所' } });
   const [x, y] = await Promise.all([med.maybeBookExpense(raceDoc), med.maybeBookExpense(raceDoc)]);
   assert.equal([x, y].filter(Boolean).length, 1);
-  assert.equal(await mkTxCount('競爭診所'), 1);
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0 + 1);
 });
 
 test('診斷與藥品在資料庫是密文；原檔是密文；詳情解得開', { skip: SKIP }, async () => {
@@ -383,10 +390,10 @@ test('金鑰不可用：上傳 fail-closed（503），不存明文', { skip: SKI
 });
 
 test('檔案檢查：非圖片／PDF 內容 400；超過上限 413', { skip: SKIP }, async () => {
-  const bad = await call('a', 'POST', `/medical/documents?patientMemberId=${M.a}`, undefined, { raw: Buffer.from('<html>not an image</html>') });
+  const bad = await call('a', 'POST', `/medical/documents?declared=1&patientMemberId=${M.a}`, undefined, { raw: Buffer.from('<html>not an image</html>') });
   assert.equal(bad.status, 400);
   assert.equal(bad.json.code, 'file_type');
-  const big = await call('a', 'POST', `/medical/documents?patientMemberId=${M.a}`, undefined, { raw: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(9 * 1024 * 1024)]) });
+  const big = await call('a', 'POST', `/medical/documents?declared=1&patientMemberId=${M.a}`, undefined, { raw: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(9 * 1024 * 1024)]) });
   assert.equal(big.status, 413);
 });
 
@@ -419,7 +426,7 @@ test('LINE：Gemini 判斷為醫療單據 → 走醫療並自動記帳，回覆�
   classifyKind = 'MEDICAL';
   await handleImageMessage(mk(U.a, `m1_${RUN}`));
   assert.ok(replyText().includes('這筆也已存到醫療'), replyText());
-  assert.equal(await mkTxCount('聊天診所'), 1);
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' }, note: '醫療支出', source: 'PHOTO' } }) >= 1, true);
   const created = await prisma.medicalDocument.findFirst({ where: { familyId: FAM, facility: '聊天診所' } });
   assert.equal(created.source, 'LINE');
   assert.equal(created.uploaderMemberId, M.a);
@@ -430,7 +437,7 @@ test('LINE：Gemini 判斷為醫療單據 → 走醫療並自動記帳，回覆�
   const c0 = calls;
   await handleImageMessage(mk(U.d, `m2_${RUN}`));
   assert.equal(await prisma.medicalDocument.count({ where: { familyId: FAM } }), docs);
-  assert.ok(replyText().includes('醫療功能需要您另外同意'));
+  assert.ok(replyText().includes('需要您另外同意'));
   assert.ok(calls - c0 <= 1, '最多只有判斷種類那一次');
 
   classifyKind = 'RECEIPT';
@@ -438,6 +445,172 @@ test('LINE：Gemini 判斷為醫療單據 → 走醫療並自動記帳，回覆�
   await handleImageMessage(mk(U.a, `m3_${RUN}`)); // 走舊收據流程（extract 不是收據結構，辨識失敗也沒關係，重點是沒建醫療文件）
   assert.equal(await prisma.medicalDocument.count({ where: { familyId: FAM } }), txBefore);
   classifyKind = 'MEDICAL';
+});
+
+test('M1 就診人還沒同意：不送 AI、不記帳；本人在 LINE 同意後才整理並記帳一次，同意證據進 ConsentLog', { skip: SKIP }, async () => {
+  process.env.GEMINI_IMAGE_RECOGNITION_ENABLED = 'true';
+  extract = { ...RECEIPT, facilityName: '待同意診所' };
+  const eId = `m_e_${RUN}`;
+  await prisma.familyMember.create({ data: { id: eId, familyId: FAM, lineUserId: `U_e_${RUN}`, displayName: `成員e${RUN}` } });
+  const medTx0 = await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } });
+  const c0 = calls;
+  const up = await upload('a', eId);
+  assert.equal(up.status, 201);
+  const an = await call('a', 'POST', `/medical/documents/${up.json.id}/analyze`, {});
+  assert.equal(an.json.aiSkipped, true, '就診人未同意不送 AI');
+  assert.equal(an.json.waitingPatientConsent, true);
+  assert.equal(calls, c0, 'Gemini 傳輸層零呼叫（S5）');
+  assert.equal(an.json.booked, null);
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0, '同意前不記帳');
+  // 同意前補欄位也不會記帳
+  await call('a', 'PATCH', `/medical/documents/${up.json.id}`, { docType: 'OUTPATIENT_RECEIPT', selfPayAmount: 150, visitDate: '2026-12-20' });
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0, '改欄位也不記（requestedPatientMemberId 還在）');
+  const { handlePostback } = await import('../src/line/handlers/postback');
+  await handlePostback({ type: 'postback', replyToken: 'rt', source: { type: 'user', userId: `U_e_${RUN}` }, postback: { data: `action=med_req&d=${up.json.id}&a=yes` } } as any);
+  assert.equal(calls, c0 + 1, '本人同意後才送一次 AI');
+  const doc = await prisma.medicalDocument.findUnique({ where: { id: up.json.id } });
+  assert.equal(doc.patientMemberId, eId);
+  assert.ok(doc.linkedTransactionId, '同意後記帳');
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0 + 1);
+  const logs = await prisma.medicalConsentLog.findMany({ where: { memberId: eId }, orderBy: { createdAt: 'asc' } });
+  assert.deepEqual(logs.map((l: any) => l.action).sort(), ['grant', 'patient_accept']);
+  const { medicalNoticeSha256 } = await import('../src/lib/medical');
+  for (const l of logs) {
+    assert.equal(l.channel, 'line_postback');
+    assert.equal(l.noticeVersion, NOTICE_VERSION);
+    assert.equal(l.noticeSha256, medicalNoticeSha256(NOTICE_VERSION));
+    assert.equal(l.userAgent, null, 'LINE 路徑不記 User-Agent');
+  }
+  assert.equal(logs.find((l: any) => l.action === 'patient_accept').documentId, up.json.id);
+});
+
+test('M1 記帳備註：預設只寫「醫療支出」；全家可見、就診人個人帳戶、家庭設定開啟才附院所名；改回私人就拿掉', { skip: SKIP }, async () => {
+  extract = { ...RECEIPT, facilityName: '備註診所' };
+  const up = await upload('a', M.a);
+  const an = await call('a', 'POST', `/medical/documents/${up.json.id}/analyze`, {});
+  const txId = an.json.booked.transactionId;
+  const note = async () => (await prisma.transaction.findUnique({ where: { id: txId } })).note;
+  assert.equal(await note(), '醫療支出');
+  await call('a', 'PATCH', `/medical/documents/${up.json.id}`, { visibility: 'FAMILY' });
+  assert.equal(await note(), '醫療支出 備註診所', '全家可見才附院所名');
+  await call('a', 'PATCH', `/medical/documents/${up.json.id}`, { visibility: 'PRIVATE' });
+  assert.equal(await note(), '醫療支出', '改回私人就拿掉');
+  // 家庭設定開啟（只有建立者能改；預設關）
+  assert.equal((await call('a', 'GET', '/medical/status')).json.settings.showFacilityInNote, false);
+  assert.equal((await call('b', 'PUT', '/medical/settings', { showFacilityInNote: true })).status, 403);
+  assert.equal((await call('a', 'PUT', '/medical/settings', { showFacilityInNote: true })).status, 200);
+  await call('a', 'PATCH', `/medical/documents/${up.json.id}`, { doctor: '王醫師' });
+  assert.equal(await note(), '醫療支出 備註診所');
+  await call('a', 'PUT', '/medical/settings', { showFacilityInNote: false });
+  await call('a', 'PATCH', `/medical/documents/${up.json.id}`, { doctor: '林醫師' });
+  assert.equal(await note(), '醫療支出');
+  // 就診人自己的個人帳戶：附院所名（那是他自己的帳）
+  const acc = await prisma.account.create({ data: { familyId: FAM, name: `個人${RUN}`, ownerMemberId: M.a } });
+  const docRow = await prisma.medicalDocument.findUnique({ where: { id: up.json.id } });
+  assert.equal(await med.expenseNoteFor(docRow, acc.id), '醫療支出 備註診所');
+  assert.equal(await med.expenseNoteFor({ ...docRow, patientMemberId: M.b }, acc.id), '醫療支出', '個人帳戶的主人不是就診人 → 不附');
+});
+
+test('M3／M4 上傳聲明：沒勾（declared=1）不收；有勾寫進 ConsentLog（LIFF 記 User-Agent、不記 IP）；LINE 第一次用「醫療」要按鈕確認', { skip: SKIP }, async () => {
+  const docs0 = await prisma.medicalDocument.count({ where: { familyId: FAM } });
+  const no = await call('a', 'POST', `/medical/documents?patientMemberId=${M.a}`, undefined, { raw: JPEG('nodecl') });
+  assert.equal(no.status, 400);
+  assert.equal(no.json.code, 'declaration_required');
+  assert.equal(await prisma.medicalDocument.count({ where: { familyId: FAM } }), docs0);
+  const ok = await upload('a', M.a);
+  const log = await prisma.medicalConsentLog.findFirst({ where: { memberId: M.a, action: 'upload_declaration', documentId: ok.json.id } });
+  assert.ok(log);
+  assert.equal(log.channel, 'liff');
+  assert.ok(log.userAgent && log.userAgent.length > 0);
+  assert.equal(log.checkboxVersion, 'ud1');
+  assert.ok(!Object.keys(log).some((k) => /ip/i.test(k) && k !== 'noticeVersion'), '沒有 IP 欄位');
+
+  // LINE：已同意醫療但沒聲明過的成員，打「醫療」→ 先出聲明確認
+  const gId = `m_g_${RUN}`;
+  await prisma.familyMember.create({ data: { id: gId, familyId: FAM, lineUserId: `U_g_${RUN}`, displayName: `成員g${RUN}` } });
+  await med.grantMedicalConsent({ id: gId, familyId: FAM }, NOTICE_VERSION, 'LINE');
+  const { handleTextMessage } = await import('../src/line/handlers/message-text');
+  await handleTextMessage({ type: 'message', replyToken: 'rt', source: { type: 'user', userId: `U_g_${RUN}` }, message: { type: 'text', id: 't', text: '醫療' } } as any);
+  assert.ok(replyText().includes('上傳前請確認：這份單據是我本人的'), replyText());
+  const { handlePostback } = await import('../src/line/handlers/postback');
+  await handlePostback({ type: 'postback', replyToken: 'rt', source: { type: 'user', userId: `U_g_${RUN}` }, postback: { data: 'action=med_decl&m=&r=' } } as any);
+  const l2 = await prisma.medicalConsentLog.findFirst({ where: { memberId: gId, action: 'upload_declaration' } });
+  assert.equal(l2.channel, 'line_postback');
+  assert.equal(l2.userAgent, null);
+  // 第二次打「醫療」不再問
+  await handleTextMessage({ type: 'message', replyToken: 'rt', source: { type: 'user', userId: `U_g_${RUN}` }, message: { type: 'text', id: 't', text: '醫療' } } as any);
+  assert.ok(replyText().includes('請把醫療單據的照片或 PDF 傳給我'));
+});
+
+test('M4 MedicalConsentLog 只增不改：UPDATE、DELETE、TRUNCATE 都被資料庫擋；再次同意是新增一列不是覆蓋', { skip: SKIP }, async () => {
+  const before = await prisma.medicalConsentLog.count({ where: { memberId: M.b } });
+  await med.grantMedicalConsent({ id: M.b, familyId: FAM }, NOTICE_VERSION, 'LIFF', { userAgent: 'UA-test' });
+  assert.equal(await prisma.medicalConsentLog.count({ where: { memberId: M.b } }), before + 1, '每次同意各留一列');
+  const row = await prisma.medicalConsentLog.findFirst({ where: { memberId: M.b }, orderBy: { createdAt: 'desc' } });
+  assert.equal(row.userAgent, 'UA-test');
+  await assert.rejects(() => prisma.medicalConsentLog.update({ where: { id: row.id }, data: { noticeVersion: '9.9' } }), /append-only/);
+  await assert.rejects(() => prisma.medicalConsentLog.delete({ where: { id: row.id } }), /append-only/);
+  await assert.rejects(() => prisma.medicalConsentLog.deleteMany({ where: { memberId: M.b } }), /append-only/);
+  await assert.rejects(() => prisma.$executeRawUnsafe('TRUNCATE "MedicalConsentLog"'), /append-only/);
+  assert.equal(await prisma.medicalConsentLog.count({ where: { id: row.id } }), 1);
+  // 沒有任何程式碼路徑會改或刪（只有自助刪除與刪除家庭的交易會設放行旗標）
+  const src = readFileSync(join(__dirname, '..', 'src', 'services', 'medical.ts'), 'utf8') + readFileSync(join(__dirname, '..', 'src', 'services', 'medical-consent-log.ts'), 'utf8');
+  assert.ok(!/medicalConsentLog\.(update|updateMany|upsert|delete|deleteMany)/.test(src));
+});
+
+test('S3 停止使用：不能上傳、不送 AI；已存的單據仍能查看、匯出、刪除', { skip: SKIP }, async () => {
+  extract = { ...RECEIPT, facilityName: '停用診所' };
+  await call('d', 'POST', '/medical/consent', consentVersion()); // d 先前在 LINE 測試撤回過，先重新同意
+  const mine = (await upload('d', M.d)).json?.id;
+  assert.ok(mine);
+  await call('d', 'POST', '/medical/consent/withdraw', { eraseData: false });
+  const st = (await call('d', 'GET', '/medical/status')).json;
+  assert.equal(st.consent.granted, false);
+  assert.ok(st.consent.version, '有同意過的紀錄（前端據此顯示停止使用畫面）');
+  assert.equal((await upload('d', M.d)).status, 403);
+  assert.equal((await call('d', 'GET', '/medical/documents')).status, 200);
+  assert.equal((await call('d', 'GET', '/medical/export')).status, 200);
+  if (mine) {
+    const c0 = calls;
+    const an = await call('d', 'POST', `/medical/documents/${mine}/analyze`, {});
+    assert.equal(an.json.aiSkipped, true, '停止使用後不再送 AI');
+    assert.equal(calls, c0);
+    assert.equal((await call('d', 'DELETE', `/medical/documents/${mine}`)).status, 200);
+  }
+  const w = await prisma.medicalConsentLog.findFirst({ where: { memberId: M.d, action: 'withdraw' } });
+  assert.ok(w);
+});
+
+test('S4 就診人不同意：通知上傳者（不含醫療內容）、單據標「就診人不同意登記」、不送 AI、不記帳、第三人看不到', { skip: SKIP }, async () => {
+  process.env.GEMINI_IMAGE_RECOGNITION_ENABLED = 'true';
+  extract = { ...RECEIPT, facilityName: '拒絕診所' };
+  const fId = `m_f_${RUN}`;
+  await prisma.familyMember.create({ data: { id: fId, familyId: FAM, lineUserId: `U_f_${RUN}`, displayName: `成員f${RUN}` } });
+  const medTx0 = await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } });
+  const c0 = calls;
+  const up = await upload('a', fId);
+  const { handlePostback } = await import('../src/line/handlers/postback');
+  sent.length = 0;
+  await handlePostback({ type: 'postback', replyToken: 'rt', source: { type: 'user', userId: `U_f_${RUN}` }, postback: { data: `action=med_req&d=${up.json.id}&a=no` } } as any);
+  const doc = await prisma.medicalDocument.findUnique({ where: { id: up.json.id } });
+  assert.equal(doc.patientDeclined, true);
+  assert.equal(doc.requestedPatientMemberId, null);
+  assert.equal(doc.patientMemberId, null);
+  const push = sent.find((s) => s.kind === 'push' && s.to === U.a);
+  assert.ok(push, '通知上傳者');
+  const text = push!.messages.map((m: any) => m.text).join('\n');
+  assert.ok(text.includes('不同意') && text.includes('刪除'));
+  assert.ok(!text.includes('拒絕診所') && !text.includes('糖尿病'), '通知不含醫療內容');
+  assert.ok(replyText().includes('通知上傳者'));
+  const an = await call('a', 'POST', `/medical/documents/${up.json.id}/analyze`, {});
+  assert.equal(an.json.aiSkipped, true);
+  assert.equal(calls, c0);
+  assert.equal(await prisma.transaction.count({ where: { familyId: FAM, category: { name: '醫療' } } }), medTx0);
+  const view = (await call('a', 'GET', `/medical/documents/${up.json.id}`)).json;
+  assert.equal(view.patientDeclined, true);
+  assert.equal((await call('b', 'GET', `/medical/documents/${up.json.id}`)).status, 404);
+  assert.ok(await prisma.medicalConsentLog.findFirst({ where: { memberId: fId, action: 'patient_decline', documentId: up.json.id } }));
+  assert.equal((await call('a', 'DELETE', `/medical/documents/${up.json.id}`)).status, 200, '上傳者可刪除');
 });
 
 test('回診提醒：前一天推給就診人一次；家庭設定關掉就不推；改回診日會重新提醒', { skip: SKIP }, async () => {

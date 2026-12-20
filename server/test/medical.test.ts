@@ -13,6 +13,13 @@ import { randomBytes } from 'node:crypto';
 import { medicalLevelFor, medicalWritableBy, AccessScope } from '../src/lib/access';
 import {
   MEDICAL_NOTICE_VERSION,
+  MEDICAL_NOTICE_URL,
+  MEDICAL_UPLOAD_DECLARATION,
+  medicalConsentPromptText,
+  medicalExpenseNote,
+  medicalNoticeSha256,
+  patientConsentRequestText,
+  patientDeclinedNoticeText,
   annualSummary,
   claimChecklist,
   dateGrounded,
@@ -253,9 +260,42 @@ test('告知版本：後端與 web 同一個版本；LIFF 與政策頁不放 emo
   for (const f of ['web/lib/medical-notice.ts', 'web/components/MedicalNotice.tsx', 'web/components/MedicalSection.tsx']) {
     assert.ok(!emoji.test(readFileSync(join(ROOT, f), 'utf8')), `${f} 不能有 emoji`);
   }
-  const notice = readFileSync(join(ROOT, 'web/lib/medical-notice.ts'), 'utf8');
-  for (const must of ['第 6 條', '特種個人資料', 'AES-256-GCM', '付費層', '全家可見', '存取紀錄', '撤回同意', '自動刪除']) assert.ok(notice.includes(must), `告知缺「${must}」`);
+  const notice = readFileSync(join(ROOT, 'web/lib/medical-notices.json'), 'utf8');
+  for (const must of ['第 6 條', '特種個人資料', 'AES-256-GCM', 'Google LLC', '中華民國境外', '美國', '短期保存', 'Cloudflare', '30 日', '全家可見', '存取紀錄', '停止使用醫療功能', '替家人上傳', '未成年子女', '自動刪除', '醫療支出']) assert.ok(notice.includes(must), `告知缺「${must}」`);
   for (const bad of ['最', '第一', '頂級', '高雄', '在地', '全台']) assert.ok(!notice.includes(bad), `告知含禁用字 ${bad}`);
+});
+
+test('告知歷版：後端與 web 的 JSON 逐位元組相同；1.1 為現行、1.0 保留；雜湊穩定；歷史版本頁存在', () => {
+  const web = readFileSync(join(ROOT, 'web/lib/medical-notices.json'), 'utf8');
+  const srv = readFileSync(join(ROOT, 'server/src/lib/medical-notices.json'), 'utf8');
+  assert.equal(web, srv, '兩份告知歷版必須相同（改一份要同步另一份）');
+  const versions = (JSON.parse(web) as { version: string }[]).map((n) => n.version);
+  assert.deepEqual(versions, ['1.1', '1.0']);
+  assert.equal(MEDICAL_NOTICE_VERSION, '1.1');
+  assert.match(medicalNoticeSha256('1.1') ?? '', /^[0-9a-f]{64}$/);
+  assert.notEqual(medicalNoticeSha256('1.1'), medicalNoticeSha256('1.0'));
+  assert.equal(medicalNoticeSha256('9.9'), null);
+  const page = readFileSync(join(ROOT, 'web/app/privacy/medical/[version]/page.tsx'), 'utf8');
+  assert.ok(page.includes('MEDICAL_NOTICE_HISTORY') && page.includes('generateStaticParams'));
+});
+
+test('LINE 同意摘要（C）、就診人推播（D）、聲明（E）、記帳備註：內容、禁用字、無 emoji', () => {
+  const c = medicalConsentPromptText();
+  for (const must of ['宇果國際行銷', 'Google Gemini', '境外', '含美國', '不用於訓練', '備註不寫院所', '30 日', MEDICAL_NOTICE_URL, '不影響記帳功能']) assert.ok(c.includes(must), `C 缺「${must}」`);
+  const d = patientConsentRequestText('小明');
+  assert.ok(d.startsWith('小明 上傳了一份醫療單據'));
+  assert.ok(d.includes('不同意也沒關係') && d.includes('我們會通知 小明') && d.includes('不會送 AI') && d.includes(c));
+  const dn = patientDeclinedNoticeText('小華');
+  assert.ok(dn.includes('不同意') && dn.includes('刪除'));
+  assert.equal(MEDICAL_UPLOAD_DECLARATION, '這份單據是我本人的，或是我未成年子女的，或已取得該家人同意上傳。');
+  const emoji = /[\p{Extended_Pictographic}️]/u;
+  for (const t of [c, d, dn]) {
+    assert.ok(!emoji.test(t));
+    for (const bad of ['最', '第一', '頂級', '高雄', '在地', '全台']) assert.ok(!t.includes(bad), `禁用字 ${bad}`);
+  }
+  assert.equal(medicalExpenseNote({ facility: '某診所', showFacility: false }), '醫療支出');
+  assert.equal(medicalExpenseNote({ facility: '某診所', showFacility: true }), '醫療支出 某診所');
+  assert.equal(medicalExpenseNote({ facility: null, showFacility: true }), '醫療支出');
 });
 
 test('/privacy 頁有醫療一節（#medical），政策 v1.0 本身不動', () => {

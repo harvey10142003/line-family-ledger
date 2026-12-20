@@ -22,6 +22,7 @@ import {
   hasMedicalConsent,
   medicalAiAvailable,
 } from '../../services/medical';
+import { appendMedicalConsentLog, hasUploadDeclaration } from '../../services/medical-consent-log';
 import {
   MEDICAL_NOTICE_VERSION,
   MEDICAL_PAUSED_TEXT,
@@ -30,6 +31,9 @@ import {
   fieldLabel,
   medicalConsentPromptText,
   medicalHintFromText,
+  patientConsentRequestText,
+  patientDeclinedNoticeText,
+  uploadDeclarationPromptText,
   sniffMime,
   type MedicalNorm,
   type UnverifiedField,
@@ -86,6 +90,10 @@ export async function handleMedicalText(member: Member, replyToken: string, text
     return true;
   }
   setMedicalHint(member.lineUserId, h.rest);
+  if (!(await hasUploadDeclaration(member.id))) {
+    await reply(replyToken, [textMsg(uploadDeclarationPromptText(), declarationButtons('', h.rest))]);
+    return true;
+  }
   await reply(replyToken, [textMsg('好，請把醫療單據的照片或 PDF 傳給我（10 分鐘內）。\n我會加密存檔、整理成就醫紀錄；有金額的收據也會同時記進記帳。')]);
   return true;
 }
@@ -94,6 +102,14 @@ function consentButtons(messageId: string) {
   return qr([
     { label: '我同意使用醫療功能', data: `action=med_consent&v=${MEDICAL_NOTICE_VERSION}&m=${messageId}`, displayText: '我同意使用醫療功能' },
     { label: '不同意', data: 'action=med_consent_decline', displayText: '不同意' },
+  ]);
+}
+
+/** 替家人上傳聲明（第一次用「醫療」指令時按鈕確認；m＝要接著處理的 LINE 訊息 id，r＝指定文字）。 */
+function declarationButtons(messageId: string, rest: string) {
+  return qr([
+    { label: '我確認，繼續', data: `action=med_decl&m=${messageId}&r=${encodeURIComponent(rest.slice(0, 60))}`, displayText: '我確認，繼續' },
+    { label: '取消', data: 'action=med_decl_no', displayText: '取消' },
   ]);
 }
 
@@ -151,6 +167,11 @@ async function processMedical(p: { member: Member; replyToken: string; messageId
     await reply(replyToken, [textMsg(medicalConsentPromptText(), consentButtons(p.messageId))]);
     return;
   }
+  if (!(await hasUploadDeclaration(member.id))) {
+    // 第一次上傳：先確認「替家人上傳」聲明（不存檔、不辨識），按確認後用 messageId 重新取檔
+    await reply(replyToken, [textMsg(uploadDeclarationPromptText(), declarationButtons(p.messageId, p.hintRest))]);
+    return;
+  }
   const scope = await loadAccessScope(member.familyId, member.id);
   // 說明文字裡有成員名字 → 當就診人（例：「醫療 小明 感冒」）
   let patientMemberId: string | null = null;
@@ -176,6 +197,9 @@ async function processMedical(p: { member: Member; replyToken: string; messageId
     return;
   }
   const docId = created.id;
+  // 指定的就診人還沒同意：先推播詢問本人（推播不含醫療內容），這份單據在本人同意前不送 AI、不記帳
+  const askedEarly = created.patientConsentRequestedFor;
+  if (askedEarly) await askPatientConsent(member, askedEarly, docId);
   let result;
   try {
     result = await analyzeDocument({ docId, actorMemberId: member.id, scope });
@@ -188,6 +212,10 @@ async function processMedical(p: { member: Member; replyToken: string; messageId
     await reply(replyToken, [textMsg('單據已加密存檔，但整理失敗了，標示為「待手動整理」。請到記帳簿的「醫療」頁自己補欄位。')]);
     return;
   }
+  if (result.waitingPatientConsent) {
+    await reply(replyToken, [textMsg('單據已加密存檔。就診人還沒同意使用醫療功能，我已經問過本人了；在他同意前，這份單據只有你看得到，也不會送 AI 辨識或記進記帳。')]);
+    return;
+  }
   if (result.aiSkipped) {
     await reply(replyToken, [textMsg(MEDICAL_PAUSED_TEXT)]);
     return;
@@ -198,14 +226,14 @@ async function processMedical(p: { member: Member; replyToken: string; messageId
   }
 
   // 本人沒同意卻被指定為就診人：推播詢問本人（推播內容不含任何醫療內容）
-  const askFor = result.patientConsentRequestedFor ?? created.patientConsentRequestedFor;
-  if (askFor) await askPatientConsent(member, askFor, docId);
+  const askFor = result.patientConsentRequestedFor;
+  if (askFor && askFor !== askedEarly) await askPatientConsent(member, askFor, docId);
 
   const lines = await summaryLines(member, result.norm, result.booked, docId);
   const messages: Reply = [];
   let quick: any;
   if (result.booked) quick = buildQuickFixReply(result.booked.transactionId, true);
-  else if (result.patientNeedsPick && !askFor) {
+  else if (result.patientNeedsPick && !askFor && !askedEarly) {
     const ids = [...(await consentedMemberIds(member.familyId))];
     const ms = await prisma.familyMember.findMany({ where: { id: { in: ids }, isPlaceholder: false }, select: { id: true, displayName: true } });
     if (ms.length) quick = qr(ms.slice(0, 12).map((m) => ({ label: m.displayName, data: `action=med_patient&d=${docId}&p=${m.id}`, displayText: `就診人是 ${m.displayName}` })));
@@ -219,10 +247,10 @@ async function summaryLines(member: Member, norm: MedicalNorm, booked: { transac
   if (booked) {
     const tx = await prisma.transaction.findUnique({ where: { id: booked.transactionId }, include: { account: true } });
     lines.push('記好了 ✅ 醫療支出');
-    lines.push(`💰 ${ntd(booked.amount)}（${norm.facility ?? '醫療院所'} ${MEDICAL_TYPE_LABEL[norm.docType]}）`);
+    lines.push(`💰 ${ntd(booked.amount)}（${MEDICAL_TYPE_LABEL[norm.docType]}）`);
     if (norm.visitDate) lines.push(`📅 ${norm.visitDate}`);
     lines.push(`👤 記錄者：${member.displayName}${tx?.account ? `　💳 ${tx.account.name}` : ''}`);
-    lines.push('🩺 這筆也已存到醫療（診斷與藥品只放在醫療紀錄，記帳那筆只有院所名與類型）');
+    lines.push('🩺 這筆也已存到醫療（診斷、藥品與院所只放在醫療紀錄，記帳那筆備註只寫「醫療支出」）');
   } else {
     lines.push('已整理成醫療紀錄 🩺（單據已加密存檔）');
     lines.push(`類型：${MEDICAL_TYPE_LABEL[norm.docType]}`);
@@ -248,7 +276,7 @@ export async function askPatientConsent(uploader: { displayName: string }, patie
       to: patient.lineUserId,
       messages: [
         textMsg(
-          `${uploader.displayName} 上傳了一份醫療單據，並指定您是就診人。\n醫療資料屬於特種個資，要先經過您本人同意才能登記在您名下；在這之前只有上傳者看得到。\n\n${medicalConsentPromptText()}`,
+          patientConsentRequestText(uploader.displayName),
           qr([
             { label: '同意並登記為就診人', data: `action=med_req&d=${docId}&a=yes`, displayText: '我同意' },
             { label: '不同意', data: `action=med_req&d=${docId}&a=no`, displayText: '不同意' },
@@ -261,6 +289,18 @@ export async function askPatientConsent(uploader: { displayName: string }, patie
   }
 }
 
+/** 就診人不同意：通知上傳者（不含醫療內容），並建議刪除該份單據。 */
+async function notifyUploaderDeclined(docId: string, patientName: string): Promise<void> {
+  try {
+    const doc = await prisma.medicalDocument.findUnique({ where: { id: docId }, select: { uploaderMemberId: true } });
+    const up = doc ? await prisma.familyMember.findUnique({ where: { id: doc.uploaderMemberId } }) : null;
+    if (!up || up.isPlaceholder) return;
+    await lineClient.pushMessage({ to: up.lineUserId, messages: [textMsg(`${patientDeclinedNoticeText(patientName)}\n${liffUrl()}`)] });
+  } catch (err) {
+    logger.error({ error: err instanceof Error ? err.name : typeof err }, 'medical decline notice push failed');
+  }
+}
+
 // ---------- postback ----------
 export async function handleMedicalPostback(userId: string, replyToken: string, action: string, params: URLSearchParams): Promise<boolean> {
   if (!action.startsWith('med_')) return false;
@@ -269,6 +309,26 @@ export async function handleMedicalPostback(userId: string, replyToken: string, 
 
   if (action === 'med_consent_decline') {
     await reply(replyToken, [textMsg('好的，沒有啟用醫療功能，也沒有保存任何單據。想用的時候再打「醫療」就可以。')]);
+    return true;
+  }
+  if (action === 'med_decl_no') {
+    await reply(replyToken, [textMsg('好的，沒有上傳。確認之後再打「醫療」就可以。')]);
+    return true;
+  }
+  if (action === 'med_decl') {
+    await appendMedicalConsentLog(prisma, member, { action: 'upload_declaration', channel: 'line_postback', noticeVersion: MEDICAL_NOTICE_VERSION });
+    const m = params.get('m');
+    if (m) {
+      try {
+        const buffer = await fetchBuffer(m);
+        await processMedical({ member, replyToken, messageId: m, buffer, hintRest: params.get('r') ?? '' });
+      } catch {
+        await reply(replyToken, [textMsg('已確認。剛才那張單據 LINE 已經取不到了，請再傳一次。')]);
+      }
+      return true;
+    }
+    setMedicalHint(userId, params.get('r') ?? '');
+    await reply(replyToken, [textMsg('好，請把醫療單據的照片或 PDF 傳給我（10 分鐘內）。\n我會加密存檔、整理成就醫紀錄；有金額的收據也會同時記進記帳。')]);
     return true;
   }
   if (action === 'med_consent') {
@@ -331,7 +391,8 @@ export async function handleMedicalPostback(userId: string, replyToken: string, 
     const docId = params.get('d');
     if (!docId) return true;
     const r = await answerPatientRequest(member, docId, params.get('a') === 'yes');
-    await reply(replyToken, [textMsg(r === 'ok' ? '已同意並登記為就診人。這份單據只有您和上傳者看得到，您可以到記帳簿「醫療」頁調整。' : r === 'declined' ? '好的，不會登記在您名下。' : '這個請求已經失效了。')]);
+    await reply(replyToken, [textMsg(r === 'ok' ? '已同意並登記為就診人。這份單據只有您和上傳者看得到，您可以到記帳簿「醫療」頁調整。' : r === 'declined' ? '好的，不會登記在您名下，我們會通知上傳者。' : '這個請求已經失效了。')]);
+    if (r === 'declined') await notifyUploaderDeclined(docId, member.displayName);
     return true;
   }
   return false;

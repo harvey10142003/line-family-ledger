@@ -73,7 +73,7 @@ export function registerMedicalRoutes(r: Router, ctx: (res: Response) => LiffCtx
   r.post('/medical/consent', async (req, res) => {
     const { member } = ctx(res);
     try {
-      await grantMedicalConsent(member, (req.body ?? {}).version, 'LIFF');
+      await grantMedicalConsent(member, (req.body ?? {}).version, 'LIFF', { userAgent: req.get('user-agent') });
       return res.json({ ok: true, consent: await getMedicalConsent(member.id) });
     } catch (err) {
       return medFail(res, err);
@@ -84,8 +84,8 @@ export function registerMedicalRoutes(r: Router, ctx: (res: Response) => LiffCtx
   r.post('/medical/consent/withdraw', async (req, res) => {
     const { member } = ctx(res);
     try {
-      if ((req.body ?? {}).eraseData === true) return res.json({ ok: true, ...(await eraseMyMedical(member)) });
-      await withdrawMedicalConsent(member, 'LIFF');
+      if ((req.body ?? {}).eraseData === true) return res.json({ ok: true, ...(await eraseMyMedical(member, { userAgent: req.get('user-agent') })) });
+      await withdrawMedicalConsent(member, 'LIFF', { userAgent: req.get('user-agent') });
       return res.json({ ok: true });
     } catch (err) {
       return medFail(res, err);
@@ -123,7 +123,9 @@ export function registerMedicalRoutes(r: Router, ctx: (res: Response) => LiffCtx
     try {
       const body = req.body as Buffer;
       const pid = typeof req.query.patientMemberId === 'string' && req.query.patientMemberId ? req.query.patientMemberId : null;
-      const created = await createDocument({ scope, uploader: member, files: [{ data: Buffer.isBuffer(body) ? body : Buffer.alloc(0) }], source: 'LIFF', patientMemberId: pid });
+      // 替家人上傳聲明（法務 M3）：沒勾（declared=1）不收；聲明寫進同意證據
+      if (req.query.declared !== '1') throw new MedicalError('declaration_required', 400, 'upload declaration required');
+      const created = await createDocument({ scope, uploader: member, files: [{ data: Buffer.isBuffer(body) ? body : Buffer.alloc(0) }], source: 'LIFF', patientMemberId: pid, declaration: { channel: 'liff', userAgent: req.get('user-agent') } });
       if (created.patientConsentRequestedFor) await askPatientConsent(member, created.patientConsentRequestedFor, created.id);
       return res.status(created.duplicateOf ? 200 : 201).json(created);
     } catch (err) {
@@ -149,7 +151,7 @@ export function registerMedicalRoutes(r: Router, ctx: (res: Response) => LiffCtx
     try {
       const r2 = await analyzeDocument({ docId: req.params.id, actorMemberId: member.id, scope });
       if (r2.patientConsentRequestedFor) await askPatientConsent(member, r2.patientConsentRequestedFor, req.params.id);
-      return res.json({ aiSkipped: r2.aiSkipped, status: r2.status, booked: r2.booked, document: await getDocument(scope, req.params.id) });
+      return res.json({ aiSkipped: r2.aiSkipped, waitingPatientConsent: !!r2.waitingPatientConsent, status: r2.status, booked: r2.booked, document: await getDocument(scope, req.params.id) });
     } catch (err) {
       logger.error({ error: err instanceof Error ? err.name : typeof err }, 'medical analyze route failed');
       return medFail(res, err);

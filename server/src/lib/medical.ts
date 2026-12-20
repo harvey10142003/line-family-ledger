@@ -4,8 +4,22 @@
 // 找不到就留空並標「待確認」（unverified），不讓 AI 編的數字進醫療紀錄與年度彙總。
 import { amountInSentence, extractAmounts } from './amount-text';
 import { ymdTaipei } from './time-tw';
+import { createHash } from 'node:crypto';
+import noticesJson from './medical-notices.json';
 
-export const MEDICAL_NOTICE_VERSION = '1.0';
+// 告知歷版（新版在最前面，只增不刪）；與 web/lib/medical-notices.json 逐位元組相同（medical.test.ts 比對）。
+const NOTICES = noticesJson as { version: string; updatedAt: string; sections: unknown }[];
+export const MEDICAL_NOTICE_VERSION = NOTICES[0].version;
+/** 同意當下的告知全文雜湊（證據用）：該版本物件的 JSON sha256。查無版本回 null。 */
+export function medicalNoticeSha256(version: string): string | null {
+  const n = NOTICES.find((x) => x.version === version);
+  return n ? createHash('sha256').update(JSON.stringify(n)).digest('hex') : null;
+}
+/** 勾選文字版本（記進 MedicalConsentLog.checkboxVersion；web 的 MEDICAL_CHECKBOX_VERSION 同值）。 */
+export const MEDICAL_CHECKBOX_VERSION = 'b1';
+/** 替家人上傳聲明的文字版本（web 同文字；LINE 按鈕確認用同一版）。 */
+export const MEDICAL_DECLARATION_VERSION = 'ud1';
+export const MEDICAL_UPLOAD_DECLARATION = '這份單據是我本人的，或是我未成年子女的，或已取得該家人同意上傳。';
 export const MEDICAL_NOTICE_URL = 'https://money.ugomk.com/privacy#medical';
 
 /** 單檔上限（加密前）、每份文件頁數上限、LIFF 一次最多幾份：避免資料庫被塞爆，也避免 Gemini 請求過大。 */
@@ -384,13 +398,43 @@ export function medicalHintFromText(text: string): { rest: string } | null {
 // ---------- 給成員看的文字 ----------
 export function medicalConsentPromptText(): string {
   return [
-    '醫療功能需要您另外同意（醫療資料屬於個資法第 6 條的特種個資）。',
-    '蒐集目的：整理您與家人的就醫單據、年度醫藥費與回診提醒。',
-    '會做的事：您傳的單據照片或 PDF 會加密後保存，並送交 AI 服務（可能在境外處理）辨識；診斷與藥品欄位另外加密。',
-    '誰看得到：預設只有就診人本人與上傳者；單筆可改成全家可見。',
-    '保存：保存到您或上傳者自己刪除、您離開家庭或家庭刪除為止；您也可以隨時撤回同意並刪除自己的醫療資料。',
+    '使用醫療功能前，需要您另外同意（醫療資料屬於個資法第 6 條特種個資）。',
+    '提供者：宇果國際行銷',
+    '目的：整理您與家人的就醫單據、年度醫藥費、理賠文件與回診提醒。',
+    '資料：單據原檔、就診日、院所、科別、醫師、診斷、藥品、金額、回診日。',
+    '處理方式：單據加密保存；同意後會送 Google Gemini 辨識（可能在境外，含美國；Google 會為防濫用短期保存，不用於訓練）。',
+    '誰看得到：預設只有就診人與上傳者。自付收據會自動記一筆「醫療支出」，備註不寫院所；金額會依帳戶讓家人看到。',
+    '保存：到您刪除、離開家庭或家庭刪除為止；備份至多再留 30 日。',
+    '權利：可隨時查閱、修改、匯出、刪除，或停止使用並刪除。',
+    '不同意：不影響記帳功能。',
     `完整說明：${MEDICAL_NOTICE_URL}`,
   ].join('\n');
+}
+
+/** 被指定為就診人的本人收到的推播（第一段說明來由與不同意的後果，接著是同意摘要）。 */
+export function patientConsentRequestText(uploaderName: string): string {
+  return [
+    `${uploaderName} 上傳了一份醫療單據，並指定您是就診人。`,
+    '這份單據要先經您本人同意，才會登記在您名下；在這之前只有上傳者看得到，也不會記成支出，也不會送 AI 辨識。',
+    `您不同意也沒關係，不會登記在您名下，我們會通知 ${uploaderName}。`,
+    '',
+    medicalConsentPromptText(),
+  ].join('\n');
+}
+
+/** 就診人不同意時，通知上傳者的訊息（不含任何醫療內容）。 */
+export function patientDeclinedNoticeText(patientName: string): string {
+  return `${patientName} 表示不同意登記為您上傳的那份醫療單據的就診人。這份單據已標示「就診人不同意登記」，只有您看得到，建議到記帳簿「醫療」頁刪除。`;
+}
+
+/** LINE「醫療」指令第一次使用時的聲明確認。 */
+export function uploadDeclarationPromptText(): string {
+  return `上傳前請確認：${MEDICAL_UPLOAD_DECLARATION}`;
+}
+
+/** 自動記帳的備註：預設固定「醫療支出」，不洩漏院所；全家可見、記在就診人自己的個人帳戶、或家庭設定開啟時才附院所名。 */
+export function medicalExpenseNote(p: { facility: string | null; showFacility: boolean }): string {
+  return p.showFacility && p.facility ? `醫療支出 ${p.facility}`.slice(0, 80) : '醫療支出';
 }
 
 export const MEDICAL_PAUSED_TEXT = '目前暫停影像辨識，單據已先加密存檔，標示為「待手動整理」。\n請到記帳簿的「醫療」頁，自己填就診日期、院所與金額即可。';
